@@ -375,17 +375,31 @@ var ContentPolicyError = class extends Error {
     super("Chron content policy refused this operation; raw persistence was not authorized as a fallback.");
   }
 };
+var POLICY_REMEDIES = {
+  mode: "Set CHRON_CONTENT_POLICY to raw, redact or skip; do not supply protected settings without an explicit mode.",
+  key: "Set CHRON_CONTENT_POLICY_KEY_FILE to a private regular file (mode 0600) containing exactly 64 hex characters; use only one key source. No key value is printed.",
+  literals: "Set CHRON_CONTENT_POLICY_LITERALS to a JSON array of at most 32 non-empty strings, each at most 256 characters and not contained in [REDACTED]. Values are not printed.",
+  budget: "Set CHRON_CONTENT_POLICY_BUDGET_MS to a finite number between 1 and 1000."
+};
+var PolicyConfigurationError = class extends ContentPolicyError {
+  constructor(field) {
+    super();
+    this.field = field;
+  }
+};
 var MASK = "[REDACTED]";
 var SCHEMA = "chron.content-policy.v1";
 function contentPolicy() {
   const mode = process.env.CHRON_CONTENT_POLICY;
   if (!mode && (process.env.CHRON_CONTENT_POLICY_KEY || process.env.CHRON_CONTENT_POLICY_KEY_FILE || process.env.CHRON_CONTENT_POLICY_LITERALS))
-    throw new ContentPolicyError();
+    throw new PolicyConfigurationError("mode");
   if (!mode || mode === "raw")
     return { mode: "raw", key: Buffer.alloc(0), literals: [], maxBytes: 65536, budgetMs: 25, id: "legacy-raw" };
+  let field = "mode";
   try {
     if (mode !== "redact" && mode !== "skip")
       throw Error();
+    field = "key";
     let key = process.env.CHRON_CONTENT_POLICY_KEY;
     if (process.env.CHRON_CONTENT_POLICY_KEY_FILE) {
       if (key)
@@ -398,9 +412,11 @@ function contentPolicy() {
     }
     if (!key || !/^[a-fA-F0-9]{64}$/.test(key))
       throw Error();
+    field = "literals";
     const literals = JSON.parse(process.env.CHRON_CONTENT_POLICY_LITERALS ?? "[]");
     if (!Array.isArray(literals) || literals.length > 32 || literals.some((s) => typeof s !== "string" || !s.length || s.length > 256 || MASK.includes(s)))
       throw Error();
+    field = "budget";
     const budgetMs = Number(process.env.CHRON_CONTENT_POLICY_BUDGET_MS ?? "25");
     if (!Number.isFinite(budgetMs) || budgetMs < 1 || budgetMs > 1e3)
       throw Error();
@@ -408,7 +424,7 @@ function contentPolicy() {
     const id = (0, import_crypto2.createHmac)("sha256", bytes).update(JSON.stringify({ mode, literals, maxBytes: 65536, budgetMs, version: 1 })).digest("hex");
     return { mode, key: bytes, literals, maxBytes: 65536, budgetMs, id };
   } catch {
-    throw new ContentPolicyError();
+    throw new PolicyConfigurationError(field);
   }
 }
 function privacyEnabled() {
@@ -540,8 +556,8 @@ function policyErrorText(error) {
   try {
     if (privacyEnabled())
       return "Chron operation failed under the configured content policy; input and driver details are not repeated.";
-  } catch {
-    return "Chron content policy could not be loaded; input is not repeated.";
+  } catch (configurationError) {
+    return "Chron content policy could not be loaded; input is not repeated. " + (configurationError instanceof PolicyConfigurationError ? POLICY_REMEDIES[configurationError.field] : "Review the protected-profile configuration.");
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -1917,6 +1933,38 @@ function hookUsage() {
   ].join("\n");
 }
 async function hookCommand(args, deps = {}) {
+  let help = false;
+  const values = /* @__PURE__ */ new Set(["--journal", "--client-version", "--invocation-id", "--on-capture-failure"]);
+  for (let i = 0; i < args.length; i++) {
+    if (values.has(args[i])) {
+      i++;
+      continue;
+    }
+    if (args[i] === "--help" || args[i] === "-h") help = true;
+  }
+  if (help) {
+    (deps.stdout ?? ((text) => {
+      process.stdout.write(text);
+    }))(hookUsage());
+    return 0;
+  }
+  try {
+    const allowed = /* @__PURE__ */ new Set(["journal", "client-version", "invocation-id", "on-capture-failure"]);
+    const seen = /* @__PURE__ */ new Set();
+    for (let i = 1; i < args.length; i++) {
+      const match = /^--([a-z-]+)(?:=(.*))?$/.exec(args[i]);
+      if (!match || !allowed.has(match[1])) throw new Error("argument");
+      if (seen.has(match[1])) throw new Error("repeated");
+      seen.add(match[1]);
+      const value = match[2] ?? args[++i];
+      if (!value?.trim() || value.startsWith("--")) throw new Error("value");
+    }
+  } catch {
+    (deps.stderr ?? ((text) => {
+      process.stderr.write(text);
+    }))("chron-hook: invalid arguments. Use chron-hook --help.\n");
+    return 64;
+  }
   const notice = args[0] === CODEX_CLIENT ? beginLaunchNotice() : null;
   try {
     const code = await executeHook(args, deps);

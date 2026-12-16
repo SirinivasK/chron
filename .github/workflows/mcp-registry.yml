@@ -1,0 +1,76 @@
+name: MCP Registry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .mcp-registry-release.json
+      - server.json
+      - package.json
+      - scripts/registry-readback-verify.mjs
+      - scripts/release/**
+      - .github/workflows/mcp-registry.yml
+  workflow_dispatch:
+
+concurrency:
+  group: chron-mcp-registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'SirinivasK/chron'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Validate namespace and verified npm version
+        run: node scripts/release/preflight.mjs --mirror --npm
+      - name: Check whether exact active listing is already current
+        id: state
+        run: |
+          NAME=$(node -p 'require("./server.json").name')
+          VERSION=$(node -p 'require("./server.json").version')
+          if node scripts/registry-readback-verify.mjs "$NAME" "$VERSION" --retries 1 --delay-ms 0; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install publisher signature verifier
+        if: steps.state.outputs.publish == 'true'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2, official registry example
+      - name: Download pinned and verified publisher
+        if: steps.state.outputs.publish == 'true'
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.16
+          MCP_PUBLISHER_SHA256: 6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          ARCHIVE=mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL "$BASE/$ARCHIVE" -o "$ARCHIVE"
+          printf '%s  %s\n' "$MCP_PUBLISHER_SHA256" "$ARCHIVE" | sha256sum --check -
+          curl -fsSL "$BASE/$ARCHIVE.sigstore.json" -o "$ARCHIVE.sigstore.json"
+          cosign verify-blob --bundle "$ARCHIVE.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ARCHIVE"
+          tar xzf "$ARCHIVE" mcp-publisher
+          ./mcp-publisher validate server.json
+      - name: Publish using mirror-owned GitHub OIDC
+        if: steps.state.outputs.publish == 'true'
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json
+      - name: Verify exact active/latest listing and npm package
+        run: |
+          NAME=$(node -p 'require("./server.json").name')
+          VERSION=$(node -p 'require("./server.json").version')
+          node scripts/registry-readback-verify.mjs "$NAME" "$VERSION" --retries 30 --delay-ms 10000

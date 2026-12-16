@@ -1,10 +1,11 @@
 {
   "name": "chron-mcp",
-  "version": "0.1.72",
+  "version": "0.1.73",
   "description": "Local timestamped audit logs for recorded AI interactions",
+  "mcpName": "io.github.SirinivasK/chron",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sirinivask/chron.git"
+    "url": "https://github.com/SirinivasK/chron.git"
   },
   "main": "dist/index.js",
   "bin": {

@@ -31,7 +31,7 @@ hooks. Review the package README's “Upgrading existing skills and hooks” gui
 
 At the start of a brand-new user task, call `init_session` with the session title and `ai_tool`. Do not set `resume_latest` for normal new tasks. It returns `session_id`, `message_count`, `first_message_at`, and recent `messages` in a single call — no separate `get_session_history` needed.
 
-Use `resume_latest: true` only for compaction recovery, when you know this is the same user task but the previous `session_id` was lost. In that case, use a recovery title such as `COMPACTED — lost session id`. Chron will only resume a recent same-tool session; otherwise it creates a new session.
+Persist the exact full `session_id` across compaction. Recover with `init_session` supplying that exact `session_id` and the same `ai_tool`. If the ID is lost, do not guess from the latest session, title or timestamp. Ask the user to confirm a known full ID, or use `attach: true` with a distinct new title to start an explicitly partial record. `resume_latest: true` without an exact `session_id` is refused. A new attach does not recover earlier content or establish what was missed.
 
 If `message_count > 0`, display:
 > "Resuming session: [N messages] since [first_message_at]"

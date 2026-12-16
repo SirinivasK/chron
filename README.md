@@ -189,12 +189,12 @@ Use `chron run` for the narrower forwarding guarantee over the channels it contr
 **CLI + MCP server:**
 
 ```bash
-npm install -g chron-mcp@0.1.72
+npm install -g chron-mcp@0.1.73
 chron setup --client=claude          # preview exact files
 chron setup --client=claude --apply  # explicitly apply that configuration
 ```
 
-> `npx chron-mcp@0.1.72` starts the MCP server only — it does not put the `chron` CLI command in your PATH. You need a global install for the CLI.
+> `npx chron-mcp@0.1.73` starts the MCP server only — it does not put the `chron` CLI command in your PATH. You need a global install for the CLI.
 
 Installation and ordinary MCP-server startup do not edit agent configuration,
 instruction files or shell profiles. `chron setup`, client `chron connect`
@@ -203,6 +203,25 @@ commands, `chron bootstrap` and `chron doctor --fix` preview changes by default;
 Project instructions additionally require `--project` (or `chron bootstrap
 --apply`). Review the printed paths before applying, then restart your client.
 MCP logging depends on client tool invocation; configuration does not prove capture.
+MCP records contain the content the client submitted to Chron. A model can log a
+draft and then change its displayed answer without submitting that change. A valid
+chain or signature verifies the retained representation; it does not establish
+that it matches the final text shown to the user. Native capture observes supported
+client events separately and remains unenforced; use `chron run` only for its
+stated guarantee over the channels it controls.
+
+Codex global setup uses `~/.codex/AGENTS.md`, the documented global instruction
+file. Existing `~/AGENTS.md` and `~/.codex/instructions.md` are left unchanged;
+review older generated blocks separately with `chron unsetup --legacy`. A custom
+non-empty `AGENTS.override.md` takes precedence, so setup refuses rather than
+editing it. Custom `CODEX_HOME` profiles need explicit manual configuration;
+setup refuses to write another profile. For project instructions, preview
+`chron setup --client=codex --project`; Codex-only setup does not create Cursor
+rules. Project overrides, client permissions and model behavior can still affect
+capture. Restart the client and run an ordinary **synthetic** chat, then check
+`chron history` and `chron coverage`. Doctor reports a configured client with no
+recorded messages as **capture unverified**. A recorded tool-family session does
+not verify every client, configuration or future turn.
 
 Shell interception is excluded from ordinary setup. `--shell-wrapper` separately
 selects a Codex wrapper for `.zshrc` and `.bashrc`; it invokes preview-only
@@ -254,7 +273,7 @@ Manual MCP config, if you need it:
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.72"]
+      "args": ["-y", "chron-mcp@0.1.73"]
     }
   }
 }
@@ -264,7 +283,7 @@ Manual MCP config, if you need it:
 
 ## CLI
 
-After `npm install -g chron-mcp@0.1.72`, the `chron` command is available globally:
+After `npm install -g chron-mcp@0.1.73`, the `chron` command is available globally:
 
 ```
 Usage: chron <command> [options]
@@ -507,7 +526,7 @@ file's location does not establish who installed it.
 The skill is separate from the MCP server's initialization instructions. The server
 advertises its logging lifecycle; it does not load these skill files automatically.
 
-Examples here pin npm resolution to `chron-mcp@0.1.72`. Review the selected release
+Examples here pin npm resolution to `chron-mcp@0.1.73`. Review the selected release
 before running it. Pins select a version, not a security certification. Changing
 the package version requires updating these recipes; regression tests check the
 skills, README examples and Smithery launcher against `package.json`.
@@ -631,10 +650,11 @@ Chron ships with `skills/chron.skill.md` — a plain-text instruction file that 
 | `log_tool_result` | Record tool output and link it to a tool call |
 | `log_code_change` | Record a file edit with operation and unified diff |
 | `log_exchange` | Log a user/assistant pair atomically (for batch imports) |
-| `list_sessions` | List all sessions ordered by most recently active |
+| `list_sessions` | List all sessions ordered by most recently active, including each session's `parent_session_id` |
 | `search_sessions` | Search recorded session messages using full-text queries |
 | `get_session_history` | Retrieve the full timestamped log for a session |
-| `verify_session` | Check the stored message hash chain for edits or broken links; this does not verify a session signature |
+| `get_session_tree` | Reconstruct the multi-agent lineage around a session — every ancestor up to the root and every descendant spawned from it, local only |
+| `verify_session` | Check chain consistency and recorded signature, clock, retention, native-provenance and enforcement claims |
 | `scan_prompt` | Scan text for secrets (API keys, credentials) before logging — returns masked detections |
 | `rehydrate_response` | Restore redacted placeholders in an assistant response back to their original values |
 | `delete_session` | Delete a session and cascade its messages/secrets |
@@ -651,14 +671,16 @@ content_hash = SHA256(session_id | role | content | created_at | prev_hash | eve
 ```
 
 `verify_session` walks the chain and returns:
-- `valid: true` — stored messages and links match their recorded hashes
-- `valid: false, first_break: <id>` — exact row ID of the first tampered message
+- `valid: true` — no checked chain or recorded verification claim failed; inspect the component results and disclosed limits
+- `valid: false` — a checked claim failed; `first_break` identifies a broken message-chain link when applicable
 
 Changing a covered message field without updating the hashes breaks verification.
 An unsigned chain does not prove immutability: someone able to edit the database
 can recompute following hashes, and removing its tail can leave a valid prefix.
-`verify_session` checks the chain, not the Ed25519 signature. Use `chron verify`
-for signature verification. A valid signature protects the signed message digest
+`verify_session` and `chron verify` check recorded signatures as well as chain
+consistency. MCP exposes separate component verdicts; unsigned or empty sessions
+do not gain a signature or completeness guarantee. Unsupported enforcement and
+native-provenance labels fail verification rather than becoming claims by default. A valid signature protects the signed message digest
 when its public key is trusted independently; a key stored only beside the data
 does not establish signer identity. Neither check certifies capture completeness
 or the truth of the conversation.
@@ -745,7 +767,7 @@ https://<your-cluster>.humio.com/api/v1/ingest/humio-structured
 **2. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.72
+npm install -g chron-mcp@0.1.73
 chron connect crowdstrike
 # Paste your ingest URL and token when prompted
 # The wizard sends a test event and confirms before saving
@@ -760,7 +782,7 @@ The wizard prints the exact block to paste. For Claude Code, add to the `chron` 
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.72"],
+      "args": ["-y", "chron-mcp@0.1.73"],
       "env": {
         "CHRON_LOGSCALE_URL": "https://<your-cluster>.humio.com/api/v1/ingest/humio-structured",
         "CHRON_LOGSCALE_TOKEN": "<your-ingest-token>"
@@ -824,7 +846,7 @@ Settings → **Data Inputs** → **HTTP Event Collector** → **New Token** → 
 **2. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.72
+npm install -g chron-mcp@0.1.73
 chron connect splunk
 # For local Docker: URL = https://localhost:8088, Token = chron-test-token
 # For a self-signed local receiver only: chron connect splunk --insecure
@@ -839,7 +861,7 @@ The wizard prints the exact block to paste. For Claude Code, add to `~/.claude.j
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.72"],
+      "args": ["-y", "chron-mcp@0.1.73"],
       "env": {
         "CHRON_SPLUNK_URL": "https://localhost:8088",
         "CHRON_SPLUNK_TOKEN": "chron-test-token",
@@ -926,7 +948,7 @@ Open the DCR → **Overview** → **JSON view** → copy the `immutableId` field
 **5. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.72
+npm install -g chron-mcp@0.1.73
 chron connect sentinel
 # Enter tenant ID, client ID, client secret, DCE URL, DCR immutable ID, and stream name
 # The wizard authenticates with Azure AD and sends a test event before saving
@@ -941,7 +963,7 @@ The wizard prints the exact block to paste. For Claude Code, add to `~/.claude.j
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.72"],
+      "args": ["-y", "chron-mcp@0.1.73"],
       "env": {
         "CHRON_SENTINEL_TENANT_ID": "<your-tenant-id>",
         "CHRON_SENTINEL_CLIENT_ID": "<your-client-id>",
@@ -1015,7 +1037,7 @@ All six must be set for events to flow. Token refresh is automatic (1-hour Azure
 For teams or remote use, run Chron as an HTTP server:
 
 ```bash
-CHRON_TRANSPORT=http CHRON_API_KEY=your-key PORT=3001 npx chron-mcp@0.1.72
+CHRON_TRANSPORT=http CHRON_API_KEY=your-key PORT=3001 npx chron-mcp@0.1.73
 ```
 
 Point your MCP config at the URL:
@@ -1106,13 +1128,38 @@ Copyright (c) 2026 Nivaya. All rights reserved.
 Source code is public for transparency only. Cloning, forking, modification, and redistribution are not permitted without explicit written permission. See [LICENSE](LICENSE) for full terms.
 
 
-### Pre-write retention policy (0.1.72)
+### Pre-write retention policy (introduced in 0.1.72)
 
-0.1.72 adds explicit `CHRON_CONTENT_POLICY=redact|skip` profiles before
+Chron supports explicit `CHRON_CONTENT_POLICY=redact|skip` profiles before
 Chron-managed content writes. The default remains **raw**; upgrading alone does
 not enable protection or remove older plaintext. Protected profiles require a
 dedicated private key and new database/journal paths; no agent configuration or
 custom hook is changed automatically.
+
+`chron settings` shows the policy of that CLI process, and setup previews disclose
+raw storage. Neither observes the environment of an already running MCP server.
+For a separate protected CLI profile, create new paths and a dedicated key:
+
+```bash
+umask 077
+mkdir -p "$HOME/.chron-protected-demo"
+openssl rand -hex 32 > "$HOME/.chron-protected-demo/policy.key"
+export CHRON_CONTENT_POLICY=redact  # or skip to omit content
+export CHRON_CONTENT_POLICY_KEY_FILE="$HOME/.chron-protected-demo/policy.key"
+export CHRON_DB_PATH="$HOME/.chron-protected-demo/chron.db"
+export CHRON_JOURNAL_PATH="$HOME/.chron-protected-demo/capture.jsonl"
+export CHRON_KEYS_DIR="$HOME/.chron-protected-demo/keys"
+chron settings
+```
+
+Use a **new, previously unused** profile directory, retain the key privately and
+use the same profile to inspect or verify its receipts. Do not overwrite an
+existing policy key. For MCP or native hooks, explicitly configure these variables
+in the actual server/hook launch environment and restart it. Do not assume a
+terminal export reaches a desktop client. Setup does not enable protection;
+protected profiles refuse setup and other unsupported administration. Review
+existing configuration separately without changing a running protected profile.
+Older plaintext, backups and independently installed skills are unchanged.
 
 `redact` uses bounded pattern/literal checks and can miss secrets. `skip` omits
 content without depending on detection. Scanner failures and over-budget scans
@@ -1129,3 +1176,43 @@ backup/restore, raw-copy previews and unsupported administration. Existing data,
 client transcripts, child files and upstream model requests are outside this
 protection. See the candidate's `docs/security/priv-001-implementation.md` source
 record for the supported-path inventory, limits and upgrade instructions.
+
+Development/CI verification uses Node 24 with Vitest 4. Runtime package support remains Node 18 and later; the test runner is a development dependency.
+
+### Local database write admission
+
+File-backed MCP database transactions use configured connections and bounded
+local admission. Local queueing and transaction acquisition share a five-second
+admission budget; scheduler delays can extend wall-clock time. Each client queues
+at most 128 waiting operations. Only acquiring a transaction before its callback
+is retried. Callback and commit failures are returned without replaying writes;
+an error after a commit may still require checking what persisted. Transaction
+connections retain foreign-key checks and FULL synchronous mode. This does not
+establish complete capture or make native hooks enforce withholding.
+
+### Recovering after context compaction
+
+Keep the exact full Chron `session_id` in the client's persistent task context.
+To reopen a known session, supply that ID to `init_session` together with the
+current task title and the same `ai_tool`. The ID takes precedence over title;
+an unknown ID or tool mismatch is refused. This does not authenticate a caller's
+claim that the ID belongs to their current task.
+
+`resume_latest: true` without an exact `session_id` is refused. A recent session
+with the same tool name is not proof of conversation identity. If the ID is lost,
+ask the user to confirm a known session, or create a distinctly titled new session
+with `attach: true`, recording an explicitly partial boundary. That does not
+recover earlier exchanges or establish which exchanges were never captured.
+Existing custom instructions are preserved; review `chron setup --help` and its
+preview to update recognized generated instructions explicitly.
+
+### A removed terminal directory
+
+If a terminal remains inside a directory deleted by cleanup, change to an
+existing directory (`cd ~`, for example) before running Chron. Operational CLI
+commands refuse an unresolved working directory rather than silently choosing a
+replacement project. Help and version checks remain available without opening a
+store. `<command> --help` is read-only; flags after a wrapped child executable
+belong to the child. Unknown options and missing option values are refused before
+performing work. In particular, use `--drill` for a restore rehearsal and
+`--dry-run` for an OTel export preview; misspellings do not authorize a real run.

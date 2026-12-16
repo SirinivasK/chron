@@ -350,12 +350,14 @@ var init_content = __esm({
 function contentPolicy() {
   const mode = process.env.CHRON_CONTENT_POLICY;
   if (!mode && (process.env.CHRON_CONTENT_POLICY_KEY || process.env.CHRON_CONTENT_POLICY_KEY_FILE || process.env.CHRON_CONTENT_POLICY_LITERALS))
-    throw new ContentPolicyError();
+    throw new PolicyConfigurationError("mode");
   if (!mode || mode === "raw")
     return { mode: "raw", key: Buffer.alloc(0), literals: [], maxBytes: 65536, budgetMs: 25, id: "legacy-raw" };
+  let field = "mode";
   try {
     if (mode !== "redact" && mode !== "skip")
       throw Error();
+    field = "key";
     let key = process.env.CHRON_CONTENT_POLICY_KEY;
     if (process.env.CHRON_CONTENT_POLICY_KEY_FILE) {
       if (key)
@@ -368,9 +370,11 @@ function contentPolicy() {
     }
     if (!key || !/^[a-fA-F0-9]{64}$/.test(key))
       throw Error();
+    field = "literals";
     const literals = JSON.parse(process.env.CHRON_CONTENT_POLICY_LITERALS ?? "[]");
     if (!Array.isArray(literals) || literals.length > 32 || literals.some((s) => typeof s !== "string" || !s.length || s.length > 256 || MASK.includes(s)))
       throw Error();
+    field = "budget";
     const budgetMs = Number(process.env.CHRON_CONTENT_POLICY_BUDGET_MS ?? "25");
     if (!Number.isFinite(budgetMs) || budgetMs < 1 || budgetMs > 1e3)
       throw Error();
@@ -378,7 +382,7 @@ function contentPolicy() {
     const id = (0, import_crypto.createHmac)("sha256", bytes2).update(JSON.stringify({ mode, literals, maxBytes: 65536, budgetMs, version: 1 })).digest("hex");
     return { mode, key: bytes2, literals, maxBytes: 65536, budgetMs, id };
   } catch {
-    throw new ContentPolicyError();
+    throw new PolicyConfigurationError(field);
   }
 }
 function privacyEnabled() {
@@ -542,8 +546,8 @@ function policyErrorText(error) {
   try {
     if (privacyEnabled())
       return "Chron operation failed under the configured content policy; input and driver details are not repeated.";
-  } catch {
-    return "Chron content policy could not be loaded; input is not repeated.";
+  } catch (configurationError) {
+    return "Chron content policy could not be loaded; input is not repeated. " + (configurationError instanceof PolicyConfigurationError ? POLICY_REMEDIES[configurationError.field] : "Review the protected-profile configuration.");
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -560,7 +564,7 @@ function claimsPolicy(text2) {
     return false;
   }
 }
-var import_crypto, import_fs, ContentPolicyError, MASK, SCHEMA, SENSITIVE_KEY;
+var import_crypto, import_fs, ContentPolicyError, POLICY_REMEDIES, PolicyConfigurationError, MASK, SCHEMA, SENSITIVE_KEY;
 var init_policy = __esm({
   "src/privacy/policy.ts"() {
     "use strict";
@@ -571,6 +575,18 @@ var init_policy = __esm({
     ContentPolicyError = class extends Error {
       constructor() {
         super("Chron content policy refused this operation; raw persistence was not authorized as a fallback.");
+      }
+    };
+    POLICY_REMEDIES = {
+      mode: "Set CHRON_CONTENT_POLICY to raw, redact or skip; do not supply protected settings without an explicit mode.",
+      key: "Set CHRON_CONTENT_POLICY_KEY_FILE to a private regular file (mode 0600) containing exactly 64 hex characters; use only one key source. No key value is printed.",
+      literals: "Set CHRON_CONTENT_POLICY_LITERALS to a JSON array of at most 32 non-empty strings, each at most 256 characters and not contained in [REDACTED]. Values are not printed.",
+      budget: "Set CHRON_CONTENT_POLICY_BUDGET_MS to a finite number between 1 and 1000."
+    };
+    PolicyConfigurationError = class extends ContentPolicyError {
+      constructor(field) {
+        super();
+        this.field = field;
       }
     };
     MASK = "[REDACTED]";
@@ -584,7 +600,7 @@ var require_package = __commonJS({
   "package.json"(exports2, module2) {
     module2.exports = {
       name: "chron-mcp",
-      version: "0.1.72",
+      version: "0.1.73",
       mcpName: "io.github.SirinivasK/chron",
       description: "Local timestamped audit logs for recorded AI interactions",
       repository: {
@@ -651,7 +667,7 @@ var require_package = __commonJS({
         "@types/uuid": "^9.0.0",
         esbuild: "^0.25.12",
         typescript: "^5.4.5",
-        vitest: "^3.2.7"
+        vitest: "^4.1.12"
       },
       overrides: {
         "@hono/node-server": "^2.0.5"
@@ -4800,12 +4816,37 @@ var require_constants = __commonJS({
 var require_buffer_util = __commonJS({
   "node_modules/ws/lib/buffer-util.js"(exports2, module2) {
     "use strict";
+    var { websocketMask, websocketUnmask } = require("http");
+    var {
+      types: { isAnyArrayBuffer }
+    } = require("util");
     var { EMPTY_BUFFER } = require_constants();
     var FastBuffer = Buffer[Symbol.species];
     function concat(list, totalLength) {
       if (list.length === 0) return EMPTY_BUFFER;
       if (list.length === 1) return list[0];
       const target = Buffer.allocUnsafe(totalLength);
+      let offset = 0;
+      for (let i = 0; i < list.length; i++) {
+        const buf = list[i];
+        target.set(buf, offset);
+        offset += buf.length;
+      }
+      if (offset < totalLength) {
+        return new FastBuffer(target.buffer, target.byteOffset, offset);
+      }
+      return target;
+    }
+    function concatSlow(list, totalLength) {
+      if (list.length === 0) return EMPTY_BUFFER;
+      if (list.length === 1) {
+        const buf = list[0];
+        if (buf.length === buf.buffer.byteLength) return buf;
+        const target2 = Buffer.allocUnsafeSlow(buf.length);
+        target2.set(buf);
+        return target2;
+      }
+      const target = Buffer.allocUnsafeSlow(totalLength);
       let offset = 0;
       for (let i = 0; i < list.length; i++) {
         const buf = list[i];
@@ -4837,7 +4878,7 @@ var require_buffer_util = __commonJS({
       toBuffer.readOnly = true;
       if (Buffer.isBuffer(data)) return data;
       let buf;
-      if (data instanceof ArrayBuffer) {
+      if (isAnyArrayBuffer(data)) {
         buf = new FastBuffer(data);
       } else if (ArrayBuffer.isView(data)) {
         buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
@@ -4849,12 +4890,22 @@ var require_buffer_util = __commonJS({
     }
     module2.exports = {
       concat,
+      concatSlow,
       mask: _mask,
       toArrayBuffer,
       toBuffer,
       unmask: _unmask
     };
-    if (!process.env.WS_NO_BUFFER_UTIL) {
+    if (websocketMask) {
+      module2.exports.mask = function(source, mask, output, offset, length) {
+        if (length < 24) _mask(source, mask, output, offset, length);
+        else websocketMask(source, mask, output, offset, length);
+      };
+      module2.exports.unmask = function(buffer, mask) {
+        if (buffer.length < 24) _unmask(buffer, mask);
+        else websocketUnmask(buffer, mask);
+      };
+    } else if (!process.env.WS_NO_BUFFER_UTIL) {
       try {
         const bufferUtil = require("bufferutil");
         module2.exports.mask = function(source, mask, output, offset, length) {
@@ -4936,6 +4987,7 @@ var require_permessage_deflate = __commonJS({
     var kCallback = Symbol("callback");
     var kBuffers = Symbol("buffers");
     var kError = Symbol("error");
+    var windowBitsRegex = /^(?:[89]|1[0-5])$/;
     var zlibLimiter;
     var PerMessageDeflate2 = class {
       /**
@@ -5008,7 +5060,7 @@ var require_permessage_deflate = __commonJS({
       /**
        * Accept an extension negotiation offer/response.
        *
-       * @param {Array} configurations The extension negotiation offers/reponse
+       * @param {Array} configurations The extension negotiation offers/response
        * @return {Object} Accepted configuration
        * @public
        */
@@ -5050,7 +5102,7 @@ var require_permessage_deflate = __commonJS({
       acceptAsServer(offers) {
         const opts = this._options;
         const accepted = offers.find((params) => {
-          if (opts.serverNoContextTakeover === false && params.server_no_context_takeover || params.server_max_window_bits && (opts.serverMaxWindowBits === false || typeof opts.serverMaxWindowBits === "number" && opts.serverMaxWindowBits > params.server_max_window_bits) || typeof opts.clientMaxWindowBits === "number" && !params.client_max_window_bits) {
+          if (opts.serverNoContextTakeover === false && params.server_no_context_takeover || params.server_max_window_bits && (opts.serverMaxWindowBits === false || typeof opts.serverMaxWindowBits === "number" && opts.serverMaxWindowBits > params.server_max_window_bits) || typeof opts.clientMaxWindowBits === "number" && (typeof params.client_max_window_bits === "number" ? opts.clientMaxWindowBits > params.client_max_window_bits : !params.client_max_window_bits)) {
             return false;
           }
           return true;
@@ -5082,9 +5134,19 @@ var require_permessage_deflate = __commonJS({
        * @private
        */
       acceptAsClient(response) {
+        if (response.length > 1) {
+          throw new Error("Multiple extension negotiation responses");
+        }
         const params = response[0];
-        if (this._options.clientNoContextTakeover === false && params.client_no_context_takeover) {
+        if (!params.client_no_context_takeover) {
+          if (this._options.clientNoContextTakeover) {
+            params.client_no_context_takeover = true;
+          }
+        } else if (this._options.clientNoContextTakeover === false) {
           throw new Error('Unexpected parameter "client_no_context_takeover"');
+        }
+        if (this._options.serverNoContextTakeover && !params.server_no_context_takeover) {
+          throw new Error('Missing parameter "server_no_context_takeover"');
         }
         if (!params.client_max_window_bits) {
           if (typeof this._options.clientMaxWindowBits === "number") {
@@ -5095,12 +5157,15 @@ var require_permessage_deflate = __commonJS({
             'Unexpected or invalid parameter "client_max_window_bits"'
           );
         }
+        if (typeof this._options.serverMaxWindowBits === "number" && (!params.server_max_window_bits || params.server_max_window_bits > this._options.serverMaxWindowBits)) {
+          throw new Error('Missing or invalid parameter "server_max_window_bits"');
+        }
         return params;
       }
       /**
        * Normalize parameters.
        *
-       * @param {Array} configurations The extension negotiation offers/reponse
+       * @param {Array} configurations The extension negotiation offers/response
        * @return {Array} The offers/response with normalized parameters
        * @private
        */
@@ -5114,26 +5179,24 @@ var require_permessage_deflate = __commonJS({
             value = value[0];
             if (key === "client_max_window_bits") {
               if (value !== true) {
-                const num = +value;
-                if (!Number.isInteger(num) || num < 8 || num > 15) {
+                if (!windowBitsRegex.test(value)) {
                   throw new TypeError(
                     `Invalid value for parameter "${key}": ${value}`
                   );
                 }
-                value = num;
+                value = +value;
               } else if (!this._isServer) {
                 throw new TypeError(
                   `Invalid value for parameter "${key}": ${value}`
                 );
               }
             } else if (key === "server_max_window_bits") {
-              const num = +value;
-              if (!Number.isInteger(num) || num < 8 || num > 15) {
+              if (!windowBitsRegex.test(value)) {
                 throw new TypeError(
                   `Invalid value for parameter "${key}": ${value}`
                 );
               }
-              value = num;
+              value = +value;
             } else if (key === "client_no_context_takeover" || key === "server_no_context_takeover") {
               if (value !== true) {
                 throw new TypeError(
@@ -5214,10 +5277,8 @@ var require_permessage_deflate = __commonJS({
             callback(err);
             return;
           }
-          const data2 = bufferUtil.concat(
-            this._inflate[kBuffers],
-            this._inflate[kTotalLength]
-          );
+          const concat = fin ? bufferUtil.concat : bufferUtil.concatSlow;
+          const data2 = concat(this._inflate[kBuffers], this._inflate[kTotalLength]);
           if (this._inflate._readableState.endEmitted) {
             this._inflate.close();
             this._inflate = null;
@@ -5585,7 +5646,10 @@ var require_receiver = __commonJS({
        * @private
        */
       _write(chunk2, encoding, cb) {
-        if (this._opcode === 8 && this._state == GET_INFO) return cb();
+        if (this._errored || this._opcode === 8 && this._state === GET_INFO) {
+          cb();
+          return;
+        }
         if (this._maxBufferedChunks > 0 && this._buffers.length >= this._maxBufferedChunks) {
           cb(
             this.createError(
@@ -5611,7 +5675,15 @@ var require_receiver = __commonJS({
        */
       consume(n) {
         this._bufferedBytes -= n;
-        if (n === this._buffers[0].length) return this._buffers.shift();
+        if (n === this._buffers[0].length) {
+          const buf = this._buffers.shift();
+          if (!this._fin && !this._compressed && this._state === GET_DATA && buf.length !== buf.buffer.byteLength) {
+            const dst2 = Buffer.allocUnsafeSlow(n);
+            dst2.set(buf);
+            return dst2;
+          }
+          return buf;
+        }
         if (n < this._buffers[0].length) {
           const buf = this._buffers[0];
           this._buffers[0] = new FastBuffer(
@@ -5619,9 +5691,19 @@ var require_receiver = __commonJS({
             buf.byteOffset + n,
             buf.length - n
           );
+          if (!this._fin && !this._compressed && this._state === GET_DATA) {
+            const dst2 = Buffer.allocUnsafeSlow(n);
+            dst2.set(new Uint8Array(buf.buffer, buf.byteOffset, n));
+            return dst2;
+          }
           return new FastBuffer(buf.buffer, buf.byteOffset, n);
         }
-        const dst = Buffer.allocUnsafe(n);
+        let dst;
+        if (!this._fin && !this._compressed && this._state === GET_DATA) {
+          dst = Buffer.allocUnsafeSlow(n);
+        } else {
+          dst = Buffer.allocUnsafe(n);
+        }
         do {
           const buf = this._buffers[0];
           const offset = dst.length - n;
@@ -5683,7 +5765,17 @@ var require_receiver = __commonJS({
           this._loop = false;
           return;
         }
-        const buf = this.consume(2);
+        let buf = this._buffers[0];
+        if (buf.length > 2) {
+          this._bufferedBytes -= 2;
+          this._buffers[0] = new FastBuffer(
+            buf.buffer,
+            buf.byteOffset + 2,
+            buf.length - 2
+          );
+        } else {
+          buf = this.consume(2);
+        }
         if ((buf[0] & 48) !== 0) {
           const error = this.createError(
             RangeError,
@@ -5917,6 +6009,7 @@ var require_receiver = __commonJS({
             unmask(data, this._mask);
           }
         }
+        this._mask = void 0;
         if (this._opcode > 7) {
           this.controlMessage(data, cb);
           return;
@@ -6249,12 +6342,15 @@ var require_sender = __commonJS({
           target[2] = target[3] = 0;
           target.writeUIntBE(dataLength, 4, 6);
         }
-        if (!options.mask) return [target, data];
+        if (!options.mask) {
+          return dataLength ? [target, data] : [target];
+        }
         target[1] |= 128;
         target[offset - 4] = mask[0];
         target[offset - 3] = mask[1];
         target[offset - 2] = mask[2];
         target[offset - 1] = mask[3];
+        if (!dataLength) return [target];
         if (skipMasking) return [target, data];
         if (merge) {
           applyMask(data, mask, target, offset, dataLength);
@@ -7011,6 +7107,7 @@ var require_websocket = __commonJS({
     var https = require("https");
     var http = require("http");
     var net = require("net");
+    var querystring = require("querystring");
     var tls = require("tls");
     var { randomBytes: randomBytes2, createHash: createHash21 } = require("crypto");
     var { Duplex, Readable } = require("stream");
@@ -7068,21 +7165,38 @@ var require_websocket = __commonJS({
           this._isServer = false;
           this._redirects = 0;
           if (protocols === void 0) {
-            protocols = [];
+            if (!options || options.protocols === void 0) {
+              protocols = [];
+            } else if (Array.isArray(options.protocols)) {
+              protocols = options.protocols;
+            } else {
+              protocols = [options.protocols];
+            }
           } else if (!Array.isArray(protocols)) {
             if (typeof protocols === "object" && protocols !== null) {
               options = protocols;
-              protocols = [];
+              if (options.protocols === void 0) {
+                protocols = [];
+              } else if (Array.isArray(options.protocols)) {
+                protocols = options.protocols;
+              } else {
+                protocols = [options.protocols];
+              }
             } else {
               protocols = [protocols];
             }
           }
-          initAsClient(this, address, protocols, options);
+          options = initAsClient(this, address, protocols, options);
         } else {
-          this._autoPong = options.autoPong;
-          this._closeTimeout = options.closeTimeout;
           this._isServer = true;
         }
+        if (options.autoPong) {
+          this._autoPong = true;
+          this._autoPongComplete = () => autoPongComplete(this);
+          this._pendingAutoPongs = 0;
+          this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+        }
+        this._closeTimeout = options.closeTimeout;
       }
       /**
        * For historical reasons, the custom "nodebuffer" type is used by the default
@@ -7269,7 +7383,6 @@ var require_websocket = __commonJS({
           }
           return;
         }
-        this._readyState = _WebSocket.CLOSING;
         this._sender.close(code, data, !this._isServer, (err) => {
           if (err) return;
           this._closeFrameSent = true;
@@ -7277,6 +7390,7 @@ var require_websocket = __commonJS({
             this._socket.end();
           }
         });
+        this._readyState = _WebSocket.CLOSING;
         setCloseTimer(this);
       }
       /**
@@ -7493,6 +7607,7 @@ var require_websocket = __commonJS({
         maxBufferedChunks: 256 * 1024,
         maxFragments: 16 * 1024,
         maxPayload: 100 * 1024 * 1024,
+        maxPendingAutoPongs: 60,
         skipUTF8Validation: false,
         perMessageDeflate: true,
         followRedirects: false,
@@ -7501,14 +7616,13 @@ var require_websocket = __commonJS({
         socketPath: void 0,
         hostname: void 0,
         protocol: void 0,
+        protocols: void 0,
         timeout: void 0,
         method: "GET",
         host: void 0,
         path: void 0,
         port: void 0
       };
-      websocket._autoPong = opts.autoPong;
-      websocket._closeTimeout = opts.closeTimeout;
       if (!protocolVersions.includes(opts.protocolVersion)) {
         throw new RangeError(
           `Unsupported protocol version: ${opts.protocolVersion} (supported versions: ${protocolVersions.join(", ")})`
@@ -7524,10 +7638,9 @@ var require_websocket = __commonJS({
           throw new SyntaxError(`Invalid URL: ${address}`);
         }
       }
-      if (parsedUrl.protocol === "http:") {
-        parsedUrl.protocol = "ws:";
-      } else if (parsedUrl.protocol === "https:") {
-        parsedUrl.protocol = "wss:";
+      if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+        parsedUrl = new URL2(parsedUrl);
+        parsedUrl.protocol = parsedUrl.protocol === "http:" ? "ws:" : "wss:";
       }
       websocket._url = parsedUrl.href;
       const isSecure = parsedUrl.protocol === "wss:";
@@ -7596,12 +7709,19 @@ var require_websocket = __commonJS({
         }
       }
       if (parsedUrl.username || parsedUrl.password) {
-        opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+        const username = querystring.unescape(parsedUrl.username);
+        const password = querystring.unescape(parsedUrl.password);
+        opts.auth = `${username}:${password}`;
       }
       if (isIpcUrl) {
-        const parts = opts.path.split(":");
-        opts.socketPath = parts[0];
-        opts.path = parts[1];
+        const i = opts.path.indexOf(":");
+        if (i === -1) {
+          opts.socketPath = opts.path;
+          opts.path = "";
+        } else {
+          opts.socketPath = opts.path.slice(0, i);
+          opts.path = opts.path.slice(i + 1);
+        }
       }
       let req;
       if (opts.followRedirects) {
@@ -7628,7 +7748,13 @@ var require_websocket = __commonJS({
         if (opts.auth && !options.headers.authorization) {
           options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
         }
-        req = websocket._req = request2(opts);
+        try {
+          req = websocket._req = request2(opts);
+        } catch (err) {
+          if (websocket._redirects === 0) throw err;
+          emitErrorAndClose(websocket, err);
+          return;
+        }
         if (websocket._redirects) {
           websocket.emit("redirect", websocket.url, req);
         }
@@ -7645,7 +7771,16 @@ var require_websocket = __commonJS({
         req = websocket._req = null;
         emitErrorAndClose(websocket, err);
       });
+      req.on("information", (info2) => {
+        if (req[kAborted]) return;
+        abortHandshake(
+          websocket,
+          req,
+          `Unexpected server response: ${info2.statusCode}`
+        );
+      });
       req.on("response", (res) => {
+        if (req[kAborted]) return;
         const location = res.headers.location;
         const statusCode = res.statusCode;
         if (location && opts.followRedirects && statusCode >= 300 && statusCode < 400) {
@@ -7672,6 +7807,7 @@ var require_websocket = __commonJS({
         }
       });
       req.on("upgrade", (res, socket, head) => {
+        if (req[kAborted]) return;
         websocket.emit("upgrade", res);
         if (websocket.readyState !== WebSocket2.CONNECTING) return;
         req = websocket._req = null;
@@ -7745,6 +7881,7 @@ var require_websocket = __commonJS({
       } else {
         req.end();
       }
+      return opts;
     }
     function emitErrorAndClose(websocket, err) {
       websocket._readyState = WebSocket2.CLOSING;
@@ -7796,8 +7933,13 @@ var require_websocket = __commonJS({
     function receiverOnConclude(code, reason) {
       const websocket = this[kWebSocket];
       websocket._closeFrameReceived = true;
-      websocket._closeMessage = reason;
       websocket._closeCode = code;
+      if (reason.length === 0) {
+        websocket._closeMessage = EMPTY_BUFFER;
+      } else {
+        websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+        websocket._closeMessage.set(reason);
+      }
       if (websocket._socket[kWebSocket] === void 0) return;
       websocket._socket.removeListener("data", socketOnData);
       process.nextTick(resume, websocket._socket);
@@ -7828,8 +7970,18 @@ var require_websocket = __commonJS({
     }
     function receiverOnPing(data) {
       const websocket = this[kWebSocket];
-      if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+      if (websocket._autoPong && websocket.readyState === WebSocket2.OPEN) {
+        if (websocket._maxPendingAutoPongs > 0 && websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs) {
+          websocket.terminate();
+        } else {
+          websocket._pendingAutoPongs++;
+          websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+        }
+      }
       websocket.emit("ping", data);
+    }
+    function autoPongComplete(websocket) {
+      websocket._pendingAutoPongs--;
     }
     function receiverOnPong(data) {
       this[kWebSocket].emit("pong", data);
@@ -8084,6 +8236,8 @@ var require_websocket_server = __commonJS({
        *     fragments
        * @param {Number} [options.maxPayload=104857600] The maximum allowed message
        *     size
+       * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+       *     pending automatic pongs
        * @param {Boolean} [options.noServer=false] Enable no server mode
        * @param {String} [options.path] Accept only connections matching this path
        * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -8106,6 +8260,7 @@ var require_websocket_server = __commonJS({
           maxBufferedChunks: 256 * 1024,
           maxFragments: 16 * 1024,
           maxPayload: 100 * 1024 * 1024,
+          maxPendingAutoPongs: 60,
           skipUTF8Validation: false,
           perMessageDeflate: false,
           handleProtocols: null,
@@ -8131,8 +8286,10 @@ var require_websocket_server = __commonJS({
           this._server = http.createServer((req, res) => {
             const body = http.STATUS_CODES[426];
             res.writeHead(426, {
+              Connection: "Upgrade",
               "Content-Length": body.length,
-              "Content-Type": "text/plain"
+              "Content-Type": "text/plain",
+              Upgrade: "websocket"
             });
             res.end(body);
           });
@@ -8250,10 +8407,12 @@ var require_websocket_server = __commonJS({
         socket.on("error", socketOnError);
         const key = req.headers["sec-websocket-key"];
         const upgrade = req.headers.upgrade;
-        const version7 = +req.headers["sec-websocket-version"];
+        const version7 = req.headers["sec-websocket-version"];
         if (req.method !== "GET") {
           const message = "Invalid HTTP method";
-          abortHandshakeOrEmitwsClientError(this, req, socket, 405, message);
+          abortHandshakeOrEmitwsClientError(this, req, socket, 405, message, {
+            Allow: "GET"
+          });
           return;
         }
         if (upgrade === void 0 || upgrade.toLowerCase() !== "websocket") {
@@ -8266,7 +8425,7 @@ var require_websocket_server = __commonJS({
           abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
           return;
         }
-        if (version7 !== 13 && version7 !== 8) {
+        if (version7 !== "13" && version7 !== "8") {
           const message = "Missing or invalid Sec-WebSocket-Version header";
           abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
             "Sec-WebSocket-Version": "13, 8"
@@ -8310,7 +8469,7 @@ var require_websocket_server = __commonJS({
         }
         if (this.options.verifyClient) {
           const info2 = {
-            origin: req.headers[`${version7 === 8 ? "sec-websocket-origin" : "origin"}`],
+            origin: req.headers[`${version7 === "8" ? "sec-websocket-origin" : "origin"}`],
             secure: !!(req.socket.authorized || req.socket.encrypted),
             req
           };
@@ -13111,6 +13270,192 @@ var init_node2 = __esm({
   }
 });
 
+// src/db/local-client.ts
+function localClient(client, createTransactionClient, waitMs = WAIT_MS) {
+  let held = false;
+  let stopped = false;
+  let unsafe = false;
+  const queue = [];
+  function acquire(deadline) {
+    if (stopped || unsafe || deadline <= import_node_perf_hooks.performance.now() || queue.length >= MAX_QUEUE) {
+      return Promise.reject(new DatabaseAdmissionError());
+    }
+    return new Promise((resolve6, reject) => {
+      const grant = () => {
+        if (stopped || unsafe || import_node_perf_hooks.performance.now() >= deadline) {
+          reject(new DatabaseAdmissionError());
+          const next = queue.shift();
+          if (next) {
+            clearTimeout(next.timer);
+            next.grant();
+          }
+          return;
+        }
+        held = true;
+        let released = false;
+        resolve6(() => {
+          if (released) return;
+          released = true;
+          held = false;
+          const next = queue.shift();
+          if (next) {
+            clearTimeout(next.timer);
+            next.grant();
+          }
+        });
+      };
+      if (!held) {
+        grant();
+        return;
+      }
+      const entry = { grant, reject, timer: setTimeout(() => {
+        const at = queue.indexOf(entry);
+        if (at >= 0) queue.splice(at, 1);
+        reject(new DatabaseAdmissionError());
+      }, Math.max(1, deadline - import_node_perf_hooks.performance.now())) };
+      queue.push(entry);
+    });
+  }
+  function refusePending() {
+    for (const entry of queue.splice(0)) {
+      clearTimeout(entry.timer);
+      entry.reject(new DatabaseAdmissionError());
+    }
+  }
+  async function run(fn) {
+    const release = await acquire(import_node_perf_hooks.performance.now() + waitMs);
+    try {
+      if (stopped || unsafe) throw new DatabaseAdmissionError();
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+  const methods = {
+    execute: (statement, args2) => run(() => typeof statement === "string" ? client.execute(statement, args2) : client.execute(statement)),
+    executeMultiple: (sql9) => run(() => client.executeMultiple(sql9)),
+    batch: (...args2) => run(() => client.batch(...args2)),
+    migrate: (...args2) => run(() => client.migrate(...args2)),
+    sync: () => run(() => client.sync()),
+    reconnect: () => run(async () => {
+      await client.reconnect();
+      await client.executeMultiple("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
+    }),
+    close: () => {
+      stopped = true;
+      refusePending();
+      client.close();
+    },
+    transaction: async (mode) => {
+      const deadline = import_node_perf_hooks.performance.now() + waitMs;
+      const release = await acquire(deadline);
+      let child;
+      let tx;
+      try {
+        for (; ; ) {
+          if (stopped || unsafe || import_node_perf_hooks.performance.now() >= deadline) throw new DatabaseAdmissionError();
+          child = createTransactionClient();
+          try {
+            await child.executeMultiple("PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
+            tx = await child.transaction(mode);
+            break;
+          } catch (error) {
+            child.close();
+            child = void 0;
+            if (!isBusy(error)) throw error;
+            if (import_node_perf_hooks.performance.now() >= deadline) throw new DatabaseAdmissionError();
+            await new Promise((resolve6) => setTimeout(resolve6, Math.min(5 + Math.floor(Math.random() * 16), Math.max(1, deadline - import_node_perf_hooks.performance.now()))));
+          }
+        }
+        const transaction = tx;
+        const owner = child;
+        let finished = false;
+        const finish = () => {
+          if (!finished) {
+            finished = true;
+            try {
+              owner.close();
+            } finally {
+              release();
+            }
+          }
+        };
+        const cleanup = () => {
+          if (!transaction.closed) {
+            unsafe = true;
+            refusePending();
+          }
+          finish();
+        };
+        return new Proxy(transaction, {
+          get(target, name2) {
+            if (name2 === "commit") return async () => {
+              if (finished) throw new DatabaseAdmissionError();
+              try {
+                await target.commit();
+                finish();
+              } catch (error) {
+                if (target.closed) finish();
+                throw error;
+              }
+            };
+            if (name2 === "rollback") return async () => {
+              if (finished) return;
+              try {
+                await target.rollback();
+              } finally {
+                cleanup();
+              }
+            };
+            if (name2 === "close") return () => {
+              if (finished) return;
+              try {
+                target.close();
+              } finally {
+                cleanup();
+              }
+            };
+            const value = Reflect.get(target, name2, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          }
+        });
+      } catch (error) {
+        try {
+          child?.close();
+        } finally {
+          release();
+        }
+        throw error;
+      }
+    }
+  };
+  return new Proxy(client, {
+    get(target, name2) {
+      if (Object.hasOwn(methods, name2)) return Reflect.get(methods, name2);
+      const value = Reflect.get(target, name2, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+function isBusy(error) {
+  return typeof error === "object" && error !== null && "code" in error && (error.code === "SQLITE_BUSY" || error.code === "SQLITE_BUSY_SNAPSHOT");
+}
+var import_node_perf_hooks, WAIT_MS, MAX_QUEUE, DatabaseAdmissionError;
+var init_local_client = __esm({
+  "src/db/local-client.ts"() {
+    "use strict";
+    import_node_perf_hooks = require("node:perf_hooks");
+    WAIT_MS = 5e3;
+    MAX_QUEUE = 128;
+    DatabaseAdmissionError = class extends Error {
+      code = "SQLITE_BUSY";
+      constructor() {
+        super("Chron database admission timed out or is unavailable; no write was retried.");
+      }
+    };
+  }
+});
+
 // node_modules/drizzle-orm/selection-proxy.js
 var SelectionProxyHandler;
 var init_selection_proxy = __esm({
@@ -17630,7 +17975,10 @@ async function initDb(dbPath3) {
       }
     }
   }
-  const client = createClient({ url: path.startsWith(":") ? path : `file:${path}` });
+  const url = path.startsWith(":") ? path : `file:${path}`;
+  const rawClient = createClient({ url });
+  const client = path.startsWith(":") ? rawClient : localClient(rawClient, () => createClient({ url }));
+  await client.executeMultiple("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
   if (policy.mode !== "raw") {
     try {
       const existing = await client.execute("select name from sqlite_master where type='table' and name in ('messages','sessions')");
@@ -17837,6 +18185,7 @@ var init_db2 = __esm({
     "use strict";
     init_policy();
     init_node2();
+    init_local_client();
     init_libsql();
     import_os2 = require("os");
     import_fs2 = require("fs");
@@ -21835,6 +22184,18 @@ var init_export = __esm({
   }
 });
 
+// src/cli/retention.ts
+function retentionDisclosure() {
+  const mode = contentPolicy().mode;
+  return `Content retention for this process: ${mode}. ` + (mode === "raw" ? "Raw storage is the default: sensitive content can be saved as supplied. Secret detection is not pre-write protection.\n" : "Protection applies to supported Chron-managed writes only; existing records and client transcripts are unchanged.\n") + "Protected profiles: CHRON_CONTENT_POLICY=redact or skip require a private CHRON_CONTENT_POLICY_KEY_FILE (64 hex characters, mode 0600), and fresh database/journal paths.\nRedact can miss secrets; skip omits content. Claude display batches and wrapper streams are omitted in both protected modes. No silent policy change is made.\nConfigure the policy in the actual MCP server or hook environment; this shell setting does not establish their policy. Setup does not enable protection. See README: Pre-write retention policy.";
+}
+var init_retention = __esm({
+  "src/cli/retention.ts"() {
+    "use strict";
+    init_policy();
+  }
+});
+
 // src/cli/settings.ts
 var settings_exports = {};
 __export(settings_exports, {
@@ -21850,6 +22211,7 @@ ${BOLD3}Chron Settings${RESET4}
 `);
   process.stdout.write(`  ${DIM2}db${RESET4}  ${CYAN2}${dbPath()}${RESET4}
 `);
+  process.stdout.write("\n  " + retentionDisclosure() + "\n");
   process.stdout.write(`
   ${DIM2}Override with CHRON_DB_PATH env var.${RESET4}
 
@@ -21859,6 +22221,7 @@ var import_os6, import_path5, RESET4, BOLD3, DIM2, CYAN2;
 var init_settings = __esm({
   "src/cli/settings.ts"() {
     "use strict";
+    init_retention();
     import_os6 = require("os");
     import_path5 = require("path");
     RESET4 = "\x1B[0m";
@@ -22025,7 +22388,7 @@ function buildChronInstructions(aiTool) {
 
 1. If this is the first turn, call \`init_session\` once:
    \`init_session(title="<3-6 word task summary>", ai_tool="${aiTool}")\`
-   Save the returned \`session_id\` \u2014 you need it for every subsequent call.
+   Persist the exact full returned \`session_id\` across context compaction \u2014 you need it for every subsequent call.
 
 2. Log the user's message:
    \`log_message(session_id, role="user", content=<exact user text>)\`
@@ -22037,7 +22400,11 @@ function buildChronInstructions(aiTool) {
 
 Repeat steps 2-4 for every exchange. Do not skip turns.
 
-For compaction recovery (prior \`session_id\` lost), call \`init_session\` with \`resume_latest=true\` and title \`COMPACTED \u2014 lost session id\`.
+For compaction recovery, call \`init_session(title="<current task>", session_id="<persisted exact full ID>", ai_tool="${aiTool}")\`.
+An explicitly supplied ID must exist and match \`ai_tool\` when supplied; otherwise Chron refuses without fallback or relabeling.
+\`resume_latest=true\` without an exact full \`session_id\` always refuses. Generic titles, timestamps and the latest session cannot establish task identity, even with one candidate.
+If the ID is lost, do not guess. Ask the user to confirm a known exact full ID, or create an explicitly partial fresh attach using \`init_session\` with \`attach=true\`, a distinct new title, and no \`session_id\` or \`resume_latest\`.
+A fresh attach records from that point forward. Do not claim to recover absent content or treat caller metadata assertions as proof of missing capture.
 
 If Chron MCP is unavailable, state it once and continue normally.
 `;
@@ -22340,7 +22707,7 @@ function change(path, description, transform) {
 function allowedPaths(cwd) {
   return /* @__PURE__ */ new Set([
     ...userMcpClientConfigs((0, import_os7.homedir)(), cwd, process.platform, process.env.APPDATA).map((c) => (0, import_path7.resolve)(c.path)),
-    ...["CLAUDE.md", "AGENTS.md", ".codex/instructions.md", ".gemini/GEMINI.md", ".zshrc", ".bashrc"].map((p) => (0, import_path7.resolve)((0, import_os7.homedir)(), p)),
+    ...["CLAUDE.md", "AGENTS.md", ".codex/instructions.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".zshrc", ".bashrc"].map((p) => (0, import_path7.resolve)((0, import_os7.homedir)(), p)),
     (0, import_path7.resolve)((0, import_os7.homedir)(), ".claude/settings.json"),
     (0, import_path7.resolve)(cwd, "AGENTS.md"),
     (0, import_path7.resolve)(cwd, ".cursor/rules/chron.mdc")
@@ -22349,6 +22716,12 @@ function allowedPaths(cwd) {
 function configurationPlan(args2, cwd = process.cwd()) {
   const client = args2.find((a) => a.startsWith("--client="))?.slice(9) ?? "all";
   if (!["all", "claude", "codex", "cursor", "gemini", "project"].includes(client)) throw new Error("Unknown setup client");
+  if (client === "all" || client === "codex") {
+    if (process.env.CODEX_HOME && (0, import_path7.resolve)(process.env.CODEX_HOME) !== (0, import_path7.resolve)((0, import_os7.homedir)(), ".codex"))
+      throw new Error("CODEX_HOME selects a custom profile. Setup currently supports ~/.codex only; configure that profile explicitly instead of writing another profile.");
+    const override = read((0, import_path7.join)((0, import_os7.homedir)(), ".codex/AGENTS.override.md"));
+    if (override?.trim()) throw new Error("Codex AGENTS.override.md overrides global AGENTS.md. Preserve and review your custom override before configuring global logging; no configuration changed.");
+  }
   const changes = [];
   const add = (p, label, transform) => {
     const c = change(p, label, transform);
@@ -22364,20 +22737,20 @@ function configurationPlan(args2, cwd = process.cwd()) {
     }
     for (const [name2, path, tool] of [
       ["claude", "CLAUDE.md", "claude"],
-      ["codex", ".codex/instructions.md", "codex"],
-      ["codex", "AGENTS.md", "codex"],
+      ["codex", ".codex/AGENTS.md", "codex"],
       ["gemini", ".gemini/GEMINI.md", "gemini"]
     ]) if (client === "all" || client === name2) add((0, import_path7.join)((0, import_os7.homedir)(), path), `${tool} logging instructions`, (text2) => instruction(text2, tool));
   }
   if (args2.includes("--project") || client === "project") {
-    add((0, import_path7.join)(cwd, "AGENTS.md"), "project logging instructions", (text2) => instruction(text2, "codex"));
+    if (["all", "project", "codex"].includes(client))
+      add((0, import_path7.join)(cwd, "AGENTS.md"), "Codex project logging instructions", (text2) => instruction(text2, "codex"));
     const rule = `---
 description: Chron AI audit logging for Cursor agent sessions
 alwaysApply: true
 ---
 
 ${buildChronInstructions("cursor")}`;
-    add((0, import_path7.join)(cwd, ".cursor/rules/chron.mdc"), "Cursor project rule", (text2) => {
+    if (["all", "project", "cursor"].includes(client)) add((0, import_path7.join)(cwd, ".cursor/rules/chron.mdc"), "Cursor project rule", (text2) => {
       if (text2 && text2 !== rule) throw new Error("Existing Cursor rule is not the exact Chron-generated rule; preserving it");
       return rule;
     });
@@ -22450,6 +22823,10 @@ async function runConfiguration(args2, undo = false) {
       return [{ ...c, before: c.after, after: c.before, description: "restore state before tracked setup" }];
     });
   } else changes = undo ? legacyRemoval(cwd) : configurationPlan(args2, cwd);
+  if (!undo) {
+    process.stdout.write(retentionDisclosure() + "\n");
+    process.stdout.write("Capture not verified by setup. Restart the client, run a synthetic ordinary chat, then check chron history and chron coverage. Prompt-driven logging can be skipped; configuration does not establish complete capture.\n");
+  }
   show(changes, undo ? "Undo preview" : "Setup preview");
   if (!args2.includes("--apply")) {
     process.stdout.write("No files changed. Repeat with --apply to authorize these changes.\n");
@@ -22564,6 +22941,7 @@ var init_configuration = __esm({
     import_os7 = require("os");
     import_path7 = require("path");
     init_instructions();
+    init_retention();
     init_mcp_config();
     SHELL_START = "# chron-codex-wrapper-start";
     SHELL_END = "# chron-codex-wrapper-end";
@@ -22585,7 +22963,14 @@ __export(connect_exports, {
   runConnect: () => runConnect
 });
 function prompt(rl, question) {
-  return new Promise((resolve6) => rl.question(question, resolve6));
+  return new Promise((resolve6, reject) => {
+    const closed = () => reject(new Error("Configuration cancelled: input closed before all required answers were supplied. No connection was established."));
+    rl.once("close", closed);
+    rl.question(question, (answer) => {
+      rl.removeListener("close", closed);
+      resolve6(answer);
+    });
+  });
 }
 function configPath2() {
   return configPath();
@@ -23044,10 +23429,13 @@ function formatTs(iso) {
   return iso.replace("T", " ").replace(/\.\d+.*$/, "");
 }
 async function buildSummary(sessionPrefix, existingDb) {
+  if (!sessionPrefix.trim()) throw new Error("A nonempty session prefix is required");
   const db = existingDb ?? await initDb();
   const allSessions = await db.select().from(sessions);
-  const session = allSessions.find((s) => s.id.startsWith(sessionPrefix));
-  if (!session) return null;
+  const matches = allSessions.filter((s) => s.id.startsWith(sessionPrefix));
+  if (matches.length === 0) return null;
+  if (matches.length > 1) throw new Error(`Ambiguous prefix "${sessionPrefix}" matches ${matches.length} sessions \u2014 use more characters`);
+  const session = matches[0];
   const msgs = await db.select().from(messages).where(eq(messages.session_id, session.id)).orderBy(...messageOrderAsc());
   const secs = await db.select().from(secrets_detected).where(eq(secrets_detected.session_id, session.id)).orderBy(asc(secrets_detected.detected_at));
   const timeline = [];
@@ -23144,9 +23532,10 @@ ${BOLD6}Session Summary${RESET7}
   process.stdout.write("\n");
 }
 async function runSummary(args2) {
-  const [prefix, ...flags] = args2;
-  const jsonMode = flags.includes("--json");
-  if (!prefix) {
+  const operands = args2.filter((a) => !a.startsWith("--"));
+  const prefix = operands[0];
+  const jsonMode = args2.includes("--json");
+  if (operands.length !== 1 || !prefix?.trim() || prefix.startsWith("-")) {
     process.stdout.write("Usage: chron summary <session-id-prefix> [--json]\n");
     process.exit(1);
   }
@@ -24336,13 +24725,13 @@ __export(prune_exports, {
 function configRetentionDays() {
   const path = configPath();
   if (!(0, import_fs12.existsSync)(path)) return null;
-  try {
-    const cfg = JSON.parse((0, import_fs12.readFileSync)(path, "utf8"));
-    const v = Number(cfg.retention_days);
-    return isNaN(v) ? null : v;
-  } catch {
-    return null;
+  const cfg = JSON.parse((0, import_fs12.readFileSync)(path, "utf8"));
+  const value = cfg?.retention_days;
+  if (value === void 0) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error("Invalid retention_days: expected a finite positive integer");
   }
+  return value;
 }
 function cutoffDate(days) {
   const d = /* @__PURE__ */ new Date();
@@ -24352,8 +24741,13 @@ function cutoffDate(days) {
 async function runPrune(args2) {
   const dryRun = args2.includes("--dry-run");
   const confirm = args2.includes("--confirm");
-  const olderArg = args2.find((a) => a.startsWith("--older-than="))?.split("=")[1];
+  const olderFlag = args2.find((a) => a === "--older-than" || a.startsWith("--older-than="));
+  const olderArg = olderFlag?.slice("--older-than=".length);
   const backupArg = args2.find((a) => a.startsWith("--backup="))?.split("=").slice(1).join("=");
+  if (dryRun && confirm) {
+    process.stderr.write("Choose either --dry-run or --confirm, not both.\n");
+    process.exit(1);
+  }
   if (!dryRun && !confirm) {
     process.stderr.write(
       "Usage: chron prune --older-than=<n>d [--dry-run | --confirm --backup=<path>]\n\n  --dry-run         Show what would be deleted without deleting\n  --confirm         Actually delete (required for real deletion)\n  --backup=<path>   Required with --confirm: a snapshot taken first\n\nExample: chron prune --older-than=90d --dry-run\n"
@@ -24361,9 +24755,9 @@ async function runPrune(args2) {
     process.exit(1);
   }
   let days;
-  if (olderArg) {
-    days = parseInt(olderArg, 10);
-    if (isNaN(days) || days <= 0) {
+  if (olderFlag !== void 0) {
+    days = Number(olderArg?.slice(0, -1));
+    if (!olderArg || !/^[1-9]\d*d$/.test(olderArg) || !Number.isSafeInteger(days)) {
       process.stderr.write(`Invalid --older-than value: ${olderArg} (expected e.g. 90d)
 `);
       process.exit(1);
@@ -24461,19 +24855,28 @@ __export(sign_exports, {
   runSign: () => runSign
 });
 async function runSign(args2) {
-  const prefix = args2[0];
-  if (!prefix) {
+  const operands = args2.filter((a) => !a.startsWith("--"));
+  const prefix = operands[0];
+  if (operands.length !== 1 || !prefix?.trim() || prefix.startsWith("-")) {
     process.stderr.write("Usage: chron sign <session-id-prefix>\n");
     process.exit(1);
   }
+  const outputDir = process.cwd();
   const db = await initDb();
   const allSessions = await db.select().from(sessions);
-  const session = allSessions.find((s) => s.id.startsWith(prefix));
-  if (!session) {
+  const matches = allSessions.filter((s) => s.id.startsWith(prefix));
+  if (matches.length === 0) {
     process.stderr.write(`Session not found: ${prefix}
 `);
     process.exit(1);
   }
+  if (matches.length > 1) {
+    process.stderr.write(`Ambiguous prefix "${prefix}" matches ${matches.length} sessions \u2014 use more characters
+`);
+    process.exit(1);
+  }
+  const session = matches[0];
+  const sigFile = (0, import_path10.join)(outputDir, `${session.id.slice(0, 8)}.chron.sig`);
   if (!session.public_key) {
     const absent = missingPublicKey(parseSessionMetadata(session.metadata));
     process.stderr.write(`Session ${session.id.slice(0, 8)}: ${absent.fact}
@@ -24525,7 +24928,6 @@ async function runSign(args2) {
     signature,
     signed_at: (/* @__PURE__ */ new Date()).toISOString()
   };
-  const sigFile = (0, import_path10.join)(process.cwd(), `${session.id.slice(0, 8)}.chron.sig`);
   (0, import_fs13.writeFileSync)(sigFile, JSON.stringify(sigData, null, 2));
   process.stdout.write(`Signed session ${session.id.slice(0, 8)}
 `);
@@ -26046,6 +26448,9 @@ function journalBindingOf2(meta) {
 }
 async function verifyEnforcement(db, sessionId, metadataRaw, journalPathOverride) {
   const meta = parseSessionMetadata(metadataRaw);
+  if (recordedCaptureMode(meta) === CAPTURE_MODE.ENFORCED_POLICY) {
+    return { supported: false, reason: "enforced:policy is not implemented; a wrapper binding cannot establish policy enforcement." };
+  }
   const binding = journalBindingOf2(meta);
   if (!binding) {
     return {
@@ -27167,8 +27572,9 @@ async function runVerify(args2) {
     await runVerifyBundle(bundleArg);
     return;
   }
-  const prefix = args2.find((a) => !a.startsWith("--"));
-  if (!prefix) {
+  const operands = args2.filter((a) => !a.startsWith("--"));
+  const prefix = operands[0];
+  if (operands.length !== 1 || !prefix?.trim() || prefix.startsWith("-")) {
     process.stderr.write(
       "Usage: chron verify <session-id-prefix>\n       chron verify --bundle=<bundle.chron.tar.gz>\n       chron verify --journal[=<path>]\n"
     );
@@ -27176,12 +27582,18 @@ async function runVerify(args2) {
   }
   const db = await initDb();
   const allSessions = await db.select().from(sessions);
-  const session = allSessions.find((s) => s.id.startsWith(prefix));
-  if (!session) {
+  const matches = allSessions.filter((s) => s.id.startsWith(prefix));
+  if (matches.length === 0) {
     process.stderr.write(`Session not found: ${prefix}
 `);
     process.exit(1);
   }
+  if (matches.length > 1) {
+    process.stderr.write(`Ambiguous prefix "${prefix}" matches ${matches.length} sessions \u2014 use more characters
+`);
+    process.exit(1);
+  }
+  const session = matches[0];
   process.stdout.write(`
 ${BOLD8}Verifying session ${session.id.slice(0, 8)}${RESET9} \u2014 ${session.title}
 
@@ -27233,7 +27645,8 @@ ${BOLD8}Capture${RESET9}
   } else if (!claimsEnforcement(sessionMeta) && !binding && nativeBinding) {
     note(`Unenforced \u2014 ${describeCaptureMode(sessionMeta)}`);
   } else if (!binding) {
-    warn(describeEnforcementSupport(sessionMeta));
+    fail(`Enforcement claim not supported \u2014 ${describeEnforcementSupport(sessionMeta)}`);
+    allOkEnforcement = false;
   } else {
     const verdict = await verifyEnforcement2(db, session.id, session.metadata);
     if (verdict.supported) {
@@ -27314,11 +27727,11 @@ ${BOLD8}Signature${RESET9}
 `);
     for (const line of absent.next) process.stdout.write(`  ${DIM7}${line}${RESET9}
 `);
-    if (session.signature) {
+    if (session.signature !== null) {
       fail("Signature cannot be verified \u2014 a signature is recorded but no public key is recorded.");
       signatureOk = false;
     }
-  } else if (!session.signature) {
+  } else if (session.signature === null) {
     warn("Not yet signed \u2014 run: chron sign " + session.id.slice(0, 8));
   } else {
     const finalHash = chained[chained.length - 1]?.content_hash ?? "";
@@ -27662,7 +28075,8 @@ function printCoverage(r) {
   } else {
     process.stdout.write(`  ${YELLOW7}No sessions logged yet${RESET10}
 `);
-    process.stdout.write(`  Run ${CYAN6}chron doctor --fix${RESET10} to configure AI tool logging.
+    process.stdout.write(r.tools.some((t) => t.configured) ? `  Capture unverified. Restart the configured client and run a short synthetic ordinary chat, then check ${CYAN6}chron history${RESET10}. Configuration alone does not establish capture.
+` : `  Preview ${CYAN6}chron setup${RESET10} to configure AI tool logging, then test a synthetic ordinary chat.
 `);
   }
   process.stdout.write("\n");
@@ -27901,6 +28315,7 @@ var init_failures = __esm({
 var doctor_exports = {};
 __export(doctor_exports, {
   captureFailureCheck: () => captureFailureCheck,
+  captureReadinessCheck: () => captureReadinessCheck,
   claudeChronConflictFixes: () => claudeChronConflictFixes,
   compareVersions: () => compareVersions,
   findClaudeChronScopes: () => findClaudeChronScopes,
@@ -28036,6 +28451,9 @@ function mcpConfigs() {
       try {
         const content = (0, import_fs22.existsSync)(instrPath) ? (0, import_fs22.readFileSync)(instrPath, "utf8") : "";
         instructionConfigured = content.includes(CHRON_INSTRUCTION_SENTINEL) || content.includes(CHRON_INSTRUCTION_BLOCK_START);
+        if (c.name === "Codex (global)" && (0, import_fs22.existsSync)((0, import_path17.join)((0, import_os11.homedir)(), ".codex", "AGENTS.override.md"))) {
+          instructionConfigured = (0, import_fs22.readFileSync)((0, import_path17.join)((0, import_os11.homedir)(), ".codex", "AGENTS.override.md"), "utf8").trim() ? false : instructionConfigured;
+        }
       } catch {
         instructionConfigured = false;
       }
@@ -28096,6 +28514,9 @@ async function httpHealthCheck(port = 3001) {
   } catch {
     return { running: false };
   }
+}
+function captureReadinessCheck(client, family, last) {
+  return last ? { pass: true, label: `${client}: capture observed for tool family`, detail: `${family} has recorded messages; last session updated ${last}. Exact client/config scope, completeness and ongoing capture are not established.` } : { pass: "warn", label: `${client}: capture unverified \u2014 no recorded messages for tool family`, detail: "Configuration alone does not establish capture.", fix: "Restart the client, run a short synthetic ordinary chat, then inspect chron history and chron coverage. For Codex, preview chron setup --client=codex --project if needed." };
 }
 async function pollForSession(dbFile, token, timeoutMs) {
   const { createClient: createClient2 } = await Promise.resolve().then(() => (init_node2(), node_exports));
@@ -28219,7 +28640,7 @@ ${RED8}\u2717${RESET11} No session appeared within 2 minutes.
     } else if (toolArg === "codex") {
       process.stdout.write(`  \u2022 Check ~/.codex/config.toml has the chron MCP server entry
 `);
-      process.stdout.write(`  \u2022 If ~/.codex/instructions.md is not loaded, add Chron instructions to AGENTS.md in your project root
+      process.stdout.write(`  \u2022 If ~/.codex/AGENTS.md is overridden or not loaded, add Chron instructions to AGENTS.md in your project root
 `);
     } else if (toolArg === "gemini") {
       process.stdout.write(`  \u2022 Check ~/.gemini/settings.json has the chron MCP entry
@@ -28322,13 +28743,13 @@ ${BOLD10}chron doctor${RESET11}  ${DIM9}v${import_package3.version}${RESET11}${f
   const lastByTool = /* @__PURE__ */ new Map();
   try {
     const { initDb: initDb2 } = await Promise.resolve().then(() => (init_db2(), db_exports));
-    const { sessions: sessions2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-    const { sql: sql9 } = await Promise.resolve().then(() => (init_drizzle_orm(), drizzle_orm_exports));
+    const { sessions: sessions2, messages: messages3 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { sql: sql9, eq: eq4 } = await Promise.resolve().then(() => (init_drizzle_orm(), drizzle_orm_exports));
     const db2 = await initDb2();
     const rows = await db2.select({
       ai_tool: sessions2.ai_tool,
       last: sql9`max(${sessions2.updated_at})`
-    }).from(sessions2).groupBy(sessions2.ai_tool);
+    }).from(sessions2).innerJoin(messages3, eq4(messages3.session_id, sessions2.id)).groupBy(sessions2.ai_tool);
     for (const r of rows) if (r.ai_tool) lastByTool.set(r.ai_tool, r.last);
   } catch {
   }
@@ -28371,6 +28792,7 @@ ${BOLD10}chron doctor${RESET11}  ${DIM9}v${import_package3.version}${RESET11}${f
       });
       if (!jsonMode) warn2(`${t.name}`, `${t.launcher.reason ?? t.launcher.status} \u2014 run: ${t.connectCommand}`);
     } else if (t.chronConfigured) {
+      results.push(captureReadinessCheck(t.name, t.captureFamily ?? t.name, t.lastRecordedForToolFamily ?? null));
       const captureDetail = t.lastRecordedForToolFamily ? `${t.captureFamily ?? t.name} last captured ${t.lastRecordedForToolFamily}; exact client or config scope is not recorded` : `${t.captureFamily ?? t.name} has no recorded session`;
       if (!jsonMode) {
         if (/^Cursor/.test(t.name)) {
@@ -28508,7 +28930,7 @@ ${BOLD10}chron doctor${RESET11}  ${DIM9}v${import_package3.version}${RESET11}${f
   if (!jsonMode) {
     process.stdout.write("\n");
     if (failures.length === 0 && warnings.length === 0) {
-      process.stdout.write(`${GREEN7}${BOLD10}All checks passed.${RESET11} Chron is correctly set up.
+      process.stdout.write(`${GREEN7}${BOLD10}All checks passed.${RESET11} Configuration checks passed. Capture observations below apply only to recorded tool-family history, not every client or turn.
 
 `);
       process.stdout.write(`${DIM9}Team AI governance: CLAIIM adds runtime ALLOW/DENY gates on top of Chron proof \u2014 ${CLAIIM_PREVIEW_URL}${RESET11}
@@ -28601,7 +29023,7 @@ var init_doctor = __esm({
     CLAIIM_PREVIEW_URL = "https://claiim.io/preview";
     INSTRUCTION_PATHS = {
       "Claude Code": (0, import_path17.join)((0, import_os11.homedir)(), "CLAUDE.md"),
-      "Codex (global)": (0, import_path17.join)((0, import_os11.homedir)(), ".codex", "instructions.md"),
+      "Codex (global)": (0, import_path17.join)((0, import_os11.homedir)(), ".codex", "AGENTS.md"),
       "Codex (~/AGENTS.md)": (0, import_path17.join)((0, import_os11.homedir)(), "AGENTS.md"),
       "Codex (project AGENTS.md)": (0, import_path17.join)(process.cwd(), "AGENTS.md"),
       "Gemini CLI": (0, import_path17.join)((0, import_os11.homedir)(), ".gemini", "GEMINI.md"),
@@ -33681,8 +34103,11 @@ async function collectSpans(sessionPrefix, since, includeContent) {
   const db = await initDb();
   const allSessions = await db.select().from(sessions);
   let selected = allSessions;
-  if (sessionPrefix) selected = allSessions.filter((s) => s.id.startsWith(sessionPrefix));
-  else if (since) selected = allSessions.filter((s) => s.updated_at >= since);
+  if (sessionPrefix !== void 0) {
+    selected = allSessions.filter((s) => s.id.startsWith(sessionPrefix));
+    if (selected.length === 0) throw new Error(`Session not found: ${sessionPrefix}`);
+    if (selected.length > 1) throw new Error(`Ambiguous session prefix "${sessionPrefix}" matches ${selected.length} sessions \u2014 use more characters`);
+  } else if (since) selected = allSessions.filter((s) => s.updated_at >= since);
   const spans = [];
   for (const s of selected) {
     const rows = await db.select().from(messages).where(eq(messages.session_id, s.id)).orderBy(...messageOrderAsc());
@@ -33702,6 +34127,11 @@ async function runOtel(args2) {
     process.exit(1);
   }
   const dryRun = args2.includes("--dry-run");
+  const selectors = args2.filter((a) => a === "--session" || a.startsWith("--session="));
+  const sessionPrefix = flag(args2, "session");
+  if (selectors.length > 1 || selectors.length === 1 && (!sessionPrefix?.trim() || sessionPrefix.startsWith("-"))) {
+    throw new Error("Use exactly one nonempty --session=<prefix> to select a single session");
+  }
   const includeContent = args2.includes("--include-content");
   const sinceRaw = flag(args2, "since");
   const since = sinceRaw ? parseSince(sinceRaw) : void 0;
@@ -33726,7 +34156,7 @@ ${RED15}\u2717${RESET20} ${e.message}
       throw e;
     }
   }
-  const { spans, sessionCount, sessionIds, db } = await collectSpans(flag(args2, "session"), since, includeContent);
+  const { spans, sessionCount, sessionIds, db } = await collectSpans(sessionPrefix, since, includeContent);
   const resource = { serviceName: "chron", serviceVersion: import_package5.version };
   process.stdout.write(`
 ${BOLD19}chron otel export${RESET20}
@@ -35142,6 +35572,10 @@ function defaultSpawn(cmd, args2) {
 }
 function splitRunArgs(args2) {
   const sep3 = args2.indexOf("--");
+  const firstCommand = args2.findIndex((a) => !a.startsWith("-"));
+  if (firstCommand >= 0 && (sep3 < 0 || firstCommand < sep3)) {
+    return { wrapper: args2.slice(0, firstCommand), command: args2.slice(firstCommand) };
+  }
   if (sep3 !== -1) {
     return { wrapper: args2.slice(0, sep3), command: args2.slice(sep3 + 1) };
   }
@@ -35570,92 +36004,73 @@ function resolveEvidenceMetadata(attach, metadata) {
 function initSession(db) {
   return async (args2) => {
     contentPolicy();
+    const requestedTool = args2.ai_tool === void 0 ? void 0 : clientLabel(args2.ai_tool);
     if (privacyEnabled()) args2 = { ...args2, title: privateIdentifier(args2.title), ai_tool: args2.ai_tool ? clientLabel(args2.ai_tool) : void 0, external_ref: args2.external_ref ? privateIdentifier(args2.external_ref) : void 0, ..."metadata" in args2 && args2.metadata ? { metadata: JSON.parse(metadataJSON(JSON.stringify(args2.metadata))) } : {} };
-    const rejection = rejectPlaceholderTool(args2.ai_tool);
-    if (rejection) return rejection;
-    const id = v4_default();
+    const refuse = (error) => ({
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify({
+        error,
+        message: "Resume requires an existing exact full session_id and matching ai_tool when supplied. No session was selected or changed."
+      }) }]
+    });
+    if (args2.resume_latest && args2.session_id === void 0) return refuse("session_id_required");
     const now = localISOString();
     let session_id;
     let created;
     let ai_tool;
-    if (args2.resume_latest) {
-      const windowMs = parseInt(process.env.CHRON_RESUME_WINDOW_MINUTES ?? "30", 10) * 6e4;
-      const requestedTool = args2.ai_tool ?? null;
-      const shouldRecoverLatest = /compact|resume|continue|lost|unknown/i.test(args2.title) || args2.title.trim().length === 0;
-      const latest = requestedTool ? await db.select().from(sessions).where(eq(sessions.ai_tool, requestedTool)).orderBy(desc(sessions.updated_at)).limit(1) : await db.select().from(sessions).orderBy(desc(sessions.updated_at)).limit(1);
-      if (latest.length > 0) {
-        const session = latest[0];
-        const ageMs = Date.now() - new Date(session.updated_at).getTime();
-        if (shouldRecoverLatest && ageMs <= windowMs) {
-          await db.update(sessions).set({ updated_at: now }).where(eq(sessions.id, session.id));
-          session_id = session.id;
-          created = false;
-          ai_tool = session.ai_tool;
-          emitEvent({ event_type: "session_started", timestamp: now, session: { id_prefix: session.id.slice(0, 8), ai_tool } });
-          terminalAudit(`session ${session.id.slice(0, 8)} resumed at ${now} (${ai_tool ?? "unknown"}: ${session.title}) [resume_latest]`, "session");
-          const limit2 = args2.limit ?? 10;
-          const [countRow2] = await db.select({
-            count: sql`count(*)`,
-            first_message_at: sql`min(${messages.created_at})`
-          }).from(messages).where(eq(messages.session_id, session_id));
-          const total2 = countRow2?.count ?? 0;
-          const first_message_at2 = countRow2?.first_message_at ?? null;
-          const recentRows2 = await db.select().from(messages).where(eq(messages.session_id, session_id)).orderBy(desc(messages.created_at), desc(sql`rowid`)).limit(limit2);
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                session_id,
-                created,
-                ai_tool,
-                message_count: total2,
-                first_message_at: first_message_at2,
-                messages: recentRows2.reverse().map((m) => ({ role: m.role, content: m.content, created_at: m.created_at }))
-              })
-            }]
-          };
-        }
-      }
-    }
-    try {
-      let publicKey = null;
-      try {
-        publicKey = generateSessionKeypair(id);
-      } catch {
-      }
-      const evidence = resolveEvidenceMetadata(args2.attach, args2.metadata);
-      await db.insert(sessions).values({
-        id,
-        title: args2.title,
-        ai_tool: args2.ai_tool ?? null,
-        created_at: now,
-        updated_at: now,
-        parent_session_id: args2.parent_session_id ?? null,
-        external_ref: args2.external_ref ?? null,
-        public_key: publicKey,
-        metadata: evidence ? JSON.stringify(evidence) : null
-      });
-      session_id = id;
-      created = true;
-      ai_tool = args2.ai_tool ?? null;
-      attachNtpMetadata(db, id);
-      const boundary = evidence?.source === EVIDENCE_SOURCE.LIVE_ATTACH ? " [live attach \u2014 partial evidence]" : "";
-      terminalAudit(`session ${id.slice(0, 8)} started at ${now} (${ai_tool ?? "unknown"}: ${args2.title})${boundary}`, "session");
-    } catch (e) {
-      const isUnique = e?.message?.includes("UNIQUE constraint failed") || e?.code === "SQLITE_CONSTRAINT_UNIQUE" || e?.cause?.message?.includes("UNIQUE constraint failed") || e?.cause?.extendedCode === "SQLITE_CONSTRAINT_UNIQUE";
-      if (!isUnique) throw e;
-      const requestedTool = args2.ai_tool ?? null;
-      const toolWhere = requestedTool !== null ? and(eq(sessions.title, args2.title), eq(sessions.ai_tool, requestedTool)) : and(eq(sessions.title, args2.title), isNull(sessions.ai_tool));
-      const existing = await db.select().from(sessions).where(toolWhere).limit(1);
-      if (existing.length === 0) {
-        throw new Error(`session_title_conflict: title "${args2.title}" is owned by a different AI tool`);
-      }
-      const session = existing[0];
-      await db.update(sessions).set({ updated_at: now }).where(eq(sessions.id, session.id));
+    if (args2.session_id !== void 0) {
+      const [session] = await db.select().from(sessions).where(eq(sessions.id, args2.session_id)).limit(1);
+      if (!session || session.id !== args2.session_id) return refuse("session_not_found");
+      if (requestedTool !== void 0 && requestedTool !== session.ai_tool) return refuse("ai_tool_mismatch");
       session_id = session.id;
       created = false;
       ai_tool = session.ai_tool;
-      terminalAudit(`session ${session.id.slice(0, 8)} resumed at ${now} (${ai_tool ?? "unknown"}: ${session.title})`, "session");
+      await db.update(sessions).set({ updated_at: now }).where(eq(sessions.id, session.id));
+      terminalAudit(`session ${session.id.slice(0, 8)} resumed at ${now} (${ai_tool ?? "unknown"}: ${session.title}) [session_id]`, "session");
+    } else {
+      const rejection = rejectPlaceholderTool(args2.ai_tool);
+      if (rejection) return rejection;
+      const id = v4_default();
+      try {
+        let publicKey = null;
+        try {
+          publicKey = generateSessionKeypair(id);
+        } catch {
+        }
+        const evidence = resolveEvidenceMetadata(args2.attach, args2.metadata);
+        await db.insert(sessions).values({
+          id,
+          title: args2.title,
+          ai_tool: args2.ai_tool ?? null,
+          created_at: now,
+          updated_at: now,
+          parent_session_id: args2.parent_session_id ?? null,
+          external_ref: args2.external_ref ?? null,
+          public_key: publicKey,
+          metadata: evidence ? JSON.stringify(evidence) : null
+        });
+        session_id = id;
+        created = true;
+        ai_tool = args2.ai_tool ?? null;
+        attachNtpMetadata(db, id);
+        const boundary = evidence?.source === EVIDENCE_SOURCE.LIVE_ATTACH ? " [live attach \u2014 partial evidence]" : "";
+        terminalAudit(`session ${id.slice(0, 8)} started at ${now} (${ai_tool ?? "unknown"}: ${args2.title})${boundary}`, "session");
+      } catch (e) {
+        const isUnique = e?.message?.includes("UNIQUE constraint failed") || e?.code === "SQLITE_CONSTRAINT_UNIQUE" || e?.cause?.message?.includes("UNIQUE constraint failed") || e?.cause?.extendedCode === "SQLITE_CONSTRAINT_UNIQUE";
+        if (!isUnique) throw e;
+        const requestedTool2 = args2.ai_tool ?? null;
+        const toolWhere = requestedTool2 !== null ? and(eq(sessions.title, args2.title), eq(sessions.ai_tool, requestedTool2)) : and(eq(sessions.title, args2.title), isNull(sessions.ai_tool));
+        const existing = await db.select().from(sessions).where(toolWhere).limit(1);
+        if (existing.length === 0) {
+          throw new Error(`session_title_conflict: title "${args2.title}" is owned by a different AI tool`);
+        }
+        const session = existing[0];
+        await db.update(sessions).set({ updated_at: now }).where(eq(sessions.id, session.id));
+        session_id = session.id;
+        created = false;
+        ai_tool = session.ai_tool;
+        terminalAudit(`session ${session.id.slice(0, 8)} resumed at ${now} (${ai_tool ?? "unknown"}: ${session.title})`, "session");
+      }
     }
     emitEvent({ event_type: "session_started", timestamp: now, session: { id_prefix: session_id.slice(0, 8), ai_tool } });
     const limit = args2.limit ?? 10;
@@ -35852,6 +36267,38 @@ function hookUsage() {
   ].join("\n");
 }
 async function hookCommand(args2, deps = {}) {
+  let help = false;
+  const values = /* @__PURE__ */ new Set(["--journal", "--client-version", "--invocation-id", "--on-capture-failure"]);
+  for (let i = 0; i < args2.length; i++) {
+    if (values.has(args2[i])) {
+      i++;
+      continue;
+    }
+    if (args2[i] === "--help" || args2[i] === "-h") help = true;
+  }
+  if (help) {
+    (deps.stdout ?? ((text2) => {
+      process.stdout.write(text2);
+    }))(hookUsage());
+    return 0;
+  }
+  try {
+    const allowed = /* @__PURE__ */ new Set(["journal", "client-version", "invocation-id", "on-capture-failure"]);
+    const seen = /* @__PURE__ */ new Set();
+    for (let i = 1; i < args2.length; i++) {
+      const match = /^--([a-z-]+)(?:=(.*))?$/.exec(args2[i]);
+      if (!match || !allowed.has(match[1])) throw new Error("argument");
+      if (seen.has(match[1])) throw new Error("repeated");
+      seen.add(match[1]);
+      const value = match[2] ?? args2[++i];
+      if (!value?.trim() || value.startsWith("--")) throw new Error("value");
+    }
+  } catch {
+    (deps.stderr ?? ((text2) => {
+      process.stderr.write(text2);
+    }))("chron-hook: invalid arguments. Use chron-hook --help.\n");
+    return 64;
+  }
   const notice = args2[0] === CODEX_CLIENT ? beginLaunchNotice() : null;
   try {
     const code = await executeHook(args2, deps);
@@ -36071,8 +36518,173 @@ var init_version2 = __esm({
 // src/cli/index.ts
 init_policy();
 var import_package6 = __toESM(require_package());
+
+// src/cli/arguments.ts
+var configuration = { flags: "apply project shell-wrapper legacy", values: "client" };
+var COMMAND_OPTIONS = {
+  help: {},
+  version: {},
+  settings: {},
+  update: {},
+  history: { values: "limit ref search", operands: 1 },
+  report: { values: "since format output" },
+  export: { flags: "signed", values: "session since output", operands: 1 },
+  secrets: { operands: 1 },
+  summary: { flags: "json", operands: 1 },
+  backup: { values: "output" },
+  restore: { flags: "drill", values: "from" },
+  prune: { flags: "dry-run confirm", values: "older-than backup" },
+  sign: { operands: 1 },
+  verify: { flags: "journal", values: "journal bundle", operands: 1 },
+  doctor: { flags: "json fix verify-logging", operands: 1 },
+  import: { flags: "dry-run confirm include-tool-output", operands: 2 },
+  review: { flags: "all full-map", values: "framework since output note", operands: 2 },
+  risk: { flags: "all", values: "since" },
+  dashboard: { values: "since output session", operands: 1 },
+  patterns: { flags: "json", values: "since stale" },
+  events: { flags: "json emit", values: "since" },
+  evidence: { flags: "json", values: "file control framework note doc finding", operands: 1 },
+  reviews: { flags: "json overdue all", values: "since reviewer", operands: 2 },
+  setup: configuration,
+  unsetup: configuration,
+  bootstrap: configuration,
+  connect: { flags: "apply project shell-wrapper legacy insecure", values: "client", operands: 1 },
+  coverage: { flags: "json evidence-use", values: "since" },
+  otel: { flags: "dry-run include-content json", values: "session since endpoint traces-endpoint batch-size limit", operands: 1 },
+  reconcile: { flags: "json" },
+  project: { values: "journal" },
+  run: { flags: "scope" },
+  attach: { values: "title", operands: 1 },
+  hook: { values: "journal client-version invocation-id on-capture-failure", operands: 1, spaceValues: true },
+  session: { operands: Number.MAX_SAFE_INTEGER }
+};
+function ownArguments(command2, args2) {
+  const separator = args2.indexOf("--");
+  if (command2 === "codex") return separator < 0 ? args2 : args2.slice(0, separator);
+  if (command2 !== "run") return args2;
+  const firstCommand = args2.findIndex((a) => !a.startsWith("-"));
+  if (firstCommand >= 0 && (separator < 0 || firstCommand < separator)) return args2.slice(0, firstCommand);
+  if (separator >= 0) return args2.slice(0, separator);
+  return firstCommand < 0 ? args2 : args2.slice(0, firstCommand);
+}
+function wantsCommandHelp(command2, args2) {
+  const own = ownArguments(command2, args2);
+  const spacedValues = command2 === "codex" ? /* @__PURE__ */ new Set(["--codex", "--journal"]) : command2 === "hook" ? /* @__PURE__ */ new Set(["--journal", "--client-version", "--invocation-id", "--on-capture-failure"]) : /* @__PURE__ */ new Set();
+  for (let i = 0; i < own.length; i++) {
+    if (spacedValues.has(own[i])) {
+      i++;
+      continue;
+    }
+    if (own[i] === "--help" || own[i] === "-h") return true;
+  }
+  return false;
+}
+function validateCommandArguments(command2, args2) {
+  if (command2 === "codex") return;
+  let spec = COMMAND_OPTIONS[["--version", "-v"].includes(command2) ? "version" : command2];
+  if (!spec) return;
+  const sub = args2[0];
+  if (command2 === "export") spec = args2.includes("--signed") ? { flags: "signed", values: "session since output" } : { operands: 1 };
+  if (command2 === "connect" && ["splunk", "sentinel", "crowdstrike"].includes(sub))
+    spec = { operands: 1, flags: sub === "splunk" ? "insecure" : "" };
+  if (command2 === "import") {
+    if (["chatgpt", "claude"].includes(sub)) spec = { operands: 2 };
+    if (sub === "claude-code") spec = { operands: 1, flags: "dry-run confirm include-tool-output" };
+  }
+  if (command2 === "otel") spec = sub === "receipts" ? { operands: 1, flags: "json", values: "limit" } : { operands: 1, flags: "dry-run include-content", values: "session since endpoint traces-endpoint batch-size" };
+  if (command2 === "review") spec = ["accept", "dismiss", "resolve"].includes(sub) ? { operands: 2, values: "note" } : { flags: "all full-map", values: "framework since output" };
+  if (command2 === "reviews" && sub === "mark") spec = { operands: 2, values: "reviewer" };
+  if (command2 === "evidence") {
+    if (sub === "list") spec = { operands: 1, flags: "json" };
+    if (sub === "import") spec = { operands: 1, flags: "json", values: "file control framework note" };
+    if (sub === "link") spec = { operands: 1, flags: "json", values: "doc finding note" };
+  }
+  const own = ownArguments(command2, args2);
+  const flags = new Set((spec.flags ?? "").split(" ").filter(Boolean));
+  const values = new Set((spec.values ?? "").split(" ").filter(Boolean));
+  const seen = /* @__PURE__ */ new Set();
+  let operands = 0;
+  for (let i = 0; i < own.length; i++) {
+    const arg = own[i];
+    if (!arg.startsWith("-")) {
+      operands++;
+      continue;
+    }
+    const match = /^--([a-z][a-z-]*)(?:=(.*))?$/.exec(arg);
+    if (!match) throw new Error("Unknown option. Use chron " + command2 + " --help.");
+    const [, key, inline] = match;
+    if (!flags.has(key) && !values.has(key)) throw new Error("Unknown option --" + key + ". Use chron " + command2 + " --help.");
+    if (seen.has(key)) throw new Error("Repeated option --" + key + ".");
+    seen.add(key);
+    if (inline !== void 0) {
+      if (!values.has(key) || !inline.trim()) throw new Error("Option --" + key + " requires a nonempty value, or does not accept a value.");
+      if (["limit", "batch-size"].includes(key) && !/^[1-9]\d*$/.test(inline)) throw new Error("Option --" + key + " requires a positive integer.");
+    } else if (values.has(key) && !flags.has(key)) {
+      if (!spec.spaceValues || !own[i + 1] || own[i + 1].startsWith("-"))
+        throw new Error("Option --" + key + " requires a nonempty value. Use --" + key + "=<value>.");
+      i++;
+    }
+  }
+  if (operands > (spec.operands ?? 0)) throw new Error("Unexpected argument. Use chron " + command2 + " --help.");
+  if (seen.has("dry-run") && seen.has("confirm")) throw new Error("--dry-run and --confirm cannot be combined.");
+  if (command2 === "verify" && (seen.has("journal") && seen.has("bundle") || (seen.has("journal") || seen.has("bundle")) && operands))
+    throw new Error("Choose exactly one verification target: session, --journal or --bundle.");
+  if (command2 === "dashboard" && seen.has("session") && operands) throw new Error("Choose one session selector.");
+}
+function commandUsage(command2) {
+  if (command2 === "codex") return "Usage: chron codex [--codex <executable>] [--journal <path>] -- [Codex arguments]\nOpt-in launcher; stdout and child status are preserved. It does not configure hooks or enforce capture.\n";
+  const spec = COMMAND_OPTIONS[command2];
+  if (!spec) return "";
+  const special = {
+    run: "[--scope] -- <command> [child arguments]",
+    hook: "<claude-code|codex> [options]",
+    session: "rename <session-id-prefix> <new-title>",
+    connect: "<codex|cursor|gemini|crowdstrike|sentinel|splunk> [options]",
+    import: "<chatgpt|claude> <file> | claude-code <--dry-run|--confirm> [--include-tool-output]",
+    review: "--framework=<soc2|iso27001|euaiact|nist-ai-rmf> [options] | <accept|dismiss|resolve> <finding-id> [--note=<text>]",
+    evidence: "<import|list|link> [options]",
+    reviews: "[options] | mark <session-id-prefix> --reviewer=<name>",
+    otel: "<export|receipts> [options]"
+  };
+  const lines = ["Usage: chron " + command2 + " " + (special[command2] ?? (spec.operands ? "[session-id-prefix] " : "") + "[options]")];
+  for (const flag2 of (spec.flags ?? "").split(" ").filter(Boolean)) lines.push("  --" + flag2);
+  for (const value of (spec.values ?? "").split(" ").filter(Boolean)) lines.push("  --" + value + "=<value>");
+  if (["setup", "unsetup", "bootstrap", "connect"].includes(command2)) lines.push("Preview is the default for agent configuration; --apply explicitly authorizes listed changes.");
+  if (command2 === "prune") lines.push("Deletion requires --confirm and --backup=<path>; --older-than=<positive integer>d selects retention.");
+  if (command2 === "hook") lines.push("Read one event from stdin; observation only, not withholding.");
+  if (command2 === "verify") lines.push("Select a session, --journal[=<path>], or --bundle=<path>.");
+  return lines.join("\n") + "\n";
+}
+
+// src/cli/errors.ts
+init_policy();
+function cliErrorText(error) {
+  const e = error;
+  if (e?.code === "ENOENT" && (e.syscall === "uv_cwd" || /process\.cwd|uv_cwd/.test(e.message ?? ""))) {
+    return 'The current working directory no longer exists or cannot be resolved. Run "cd ~" or change to an existing directory, then retry. Chron did not select a replacement project directory.';
+  }
+  return policyErrorText(error);
+}
+
+// src/cli/index.ts
 var [, , command, ...args] = process.argv;
 async function main() {
+  if (command === void 0 || ["help", "--help", "-h"].includes(command)) {
+    if (command === "help" && !wantsCommandHelp(command, args)) validateCommandArguments(command, args);
+    printHelp2();
+    return;
+  }
+  if (["version", "--version", "-v"].includes(command) && args.length === 0) {
+    process.stdout.write(`chron-mcp ${import_package6.version}
+`);
+    return;
+  }
+  if (wantsCommandHelp(command, args) && commandUsage(command)) {
+    process.stdout.write(commandUsage(command));
+    return;
+  }
+  validateCommandArguments(command, args);
+  process.cwd();
   contentPolicy();
   if (privacyEnabled() && ["reconcile", "backup", "restore", "evidence", "connect", "setup", "unsetup", "bootstrap", "update", "otel"].includes(command ?? "")) throw new ContentPolicyError();
   switch (command) {
@@ -36411,7 +37023,7 @@ Options (dashboard):
   );
 }
 main().catch((err) => {
-  process.stderr.write(`Error: ${policyErrorText(err)}
+  process.stderr.write(`Error: ${cliErrorText(err)}
 `);
   process.exit(1);
 });

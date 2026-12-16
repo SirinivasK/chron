@@ -1,0 +1,4 @@
+import {appendFileSync} from 'node:fs';
+import {pathToFileURL} from 'node:url';
+export function releaseSummary(npm,mirror,registry){const complete=[npm,mirror,registry].every(x=>x==='success');return {complete,text:`## Chron release: ${complete?'COMPLETE':'INCOMPLETE — do not announce full release'}\n\n- npm publication/install/payload check: ${npm}\n- public mirror: ${mirror}\n- MCP Registry exact-version read-back: ${registry}\n\n${complete?'All three release stages verified.':'Earlier stages may already have published. Retry failed stages; do not infer rollback or absence from a failed workflow.'}\n`};}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){const r=releaseSummary(process.env.NPM_OUTCOME??'unknown',process.env.MIRROR_OUTCOME??'unknown',process.env.REGISTRY_OUTCOME??'unknown');if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,r.text);console.log(r.text);}

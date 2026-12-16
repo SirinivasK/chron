@@ -6,12 +6,12 @@
     "url": "https://github.com/SirinivasK/chron",
     "source": "github"
   },
-  "version": "0.1.72",
+  "version": "0.1.73",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "chron-mcp",
-      "version": "0.1.72",
+      "version": "0.1.73",
       "transport": {
         "type": "stdio"
       },

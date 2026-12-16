@@ -1,0 +1,5 @@
+import {readFileSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+export function registryRequest(version,sha256,runId,attempt){if(!/^\d+\.\d+\.\d+$/.test(version)||!/^[a-f0-9]{64}$/.test(sha256)||!/^\d+$/.test(runId)||!/^\d+$/.test(attempt))throw Error('Invalid registry retry-request identity.');return {version,gated_archive_sha256:sha256,workflow_run:runId,workflow_attempt:attempt};}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){try{const [archive,out]=process.argv.slice(2);if(!archive||!out)throw Error('usage: request.mjs <gated-tarball> <mirror-request-path>');const pkg=JSON.parse(readFileSync('package.json','utf8'));const sha=createHash('sha256').update(readFileSync(archive)).digest('hex');const request=registryRequest(pkg.version,sha,process.env.GITHUB_RUN_ID??'',process.env.GITHUB_RUN_ATTEMPT??'');writeFileSync(out,JSON.stringify(request,null,2)+'\n');}catch(e){console.error(e.message);process.exitCode=1;}}
