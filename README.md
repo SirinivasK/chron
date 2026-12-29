@@ -189,12 +189,12 @@ Use `chron run` for the narrower forwarding guarantee over the channels it contr
 **CLI + MCP server:**
 
 ```bash
-npm install -g chron-mcp@0.1.73
+npm install -g chron-mcp@0.1.74
 chron setup --client=claude          # preview exact files
 chron setup --client=claude --apply  # explicitly apply that configuration
 ```
 
-> `npx chron-mcp@0.1.73` starts the MCP server only — it does not put the `chron` CLI command in your PATH. You need a global install for the CLI.
+> `npx chron-mcp@0.1.74` starts the MCP server only — it does not put the `chron` CLI command in your PATH. You need a global install for the CLI.
 
 Installation and ordinary MCP-server startup do not edit agent configuration,
 instruction files or shell profiles. `chron setup`, client `chron connect`
@@ -242,6 +242,17 @@ overwriting your edits. Close other configuration writers while applying or undo
 A failed apply may leave partial changes; retain the printed paths and receipts
 for inspection instead of repeatedly applying blindly.
 
+Before uninstalling, prefer `chron unsetup --best-effort --apply` over plain
+`chron unsetup`. It walks every tracked setup, not only the most recent one,
+restores or removes each file independently (a hand-edited file is left alone
+and reported rather than blocking everything else), never touches a `--project`
+setup from a different directory, and reports any manually configured native
+hook it finds without modifying it. Run it from anywhere; `--best-effort` does
+not require the original setup directory. **npm does not run this, or any
+cleanup, automatically on uninstall** — `preuninstall`/`postuninstall` scripts
+are not implemented for any npm package (`npm help scripts`), so this step is
+always manual.
+
 For configuration installed by older versions, `chron unsetup --legacy` previews
 removal of exact recognized instruction/wrapper blocks, MCP entries and the old
 Claude SessionStart command. Add `--apply` only after reviewing. Customized,
@@ -249,8 +260,9 @@ unbounded or credential-bearing entries are refused for manual review. Recogniti
 is limited to exact known generated content; older instruction wording may require
 manual cleanup. This does
 not recover content overwritten by older releases. No journal, database, signing
-keys or SIEM settings are removed. Run cleanup before `npm uninstall -g chron-mcp`;
-package uninstall does not run configuration cleanup automatically.
+keys or SIEM settings are removed. Run cleanup (`chron unsetup --best-effort --apply`)
+before `npm uninstall -g chron-mcp`; package uninstall does not run configuration
+cleanup automatically, and npm has no lifecycle hook that could.
 
 First run creates `~/.chron/chron.db` automatically. No database setup, no env vars, no migrations.
 
@@ -273,7 +285,7 @@ Manual MCP config, if you need it:
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.73"]
+      "args": ["-y", "chron-mcp@0.1.74"]
     }
   }
 }
@@ -283,7 +295,7 @@ Manual MCP config, if you need it:
 
 ## CLI
 
-After `npm install -g chron-mcp@0.1.73`, the `chron` command is available globally:
+After `npm install -g chron-mcp@0.1.74`, the `chron` command is available globally:
 
 ```
 Usage: chron <command> [options]
@@ -526,7 +538,7 @@ file's location does not establish who installed it.
 The skill is separate from the MCP server's initialization instructions. The server
 advertises its logging lifecycle; it does not load these skill files automatically.
 
-Examples here pin npm resolution to `chron-mcp@0.1.73`. Review the selected release
+Examples here pin npm resolution to `chron-mcp@0.1.74`. Review the selected release
 before running it. Pins select a version, not a security certification. Changing
 the package version requires updating these recipes; regression tests check the
 skills, README examples and Smithery launcher against `package.json`.
@@ -767,7 +779,7 @@ https://<your-cluster>.humio.com/api/v1/ingest/humio-structured
 **2. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.73
+npm install -g chron-mcp@0.1.74
 chron connect crowdstrike
 # Paste your ingest URL and token when prompted
 # The wizard sends a test event and confirms before saving
@@ -782,7 +794,7 @@ The wizard prints the exact block to paste. For Claude Code, add to the `chron` 
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.73"],
+      "args": ["-y", "chron-mcp@0.1.74"],
       "env": {
         "CHRON_LOGSCALE_URL": "https://<your-cluster>.humio.com/api/v1/ingest/humio-structured",
         "CHRON_LOGSCALE_TOKEN": "<your-ingest-token>"
@@ -846,7 +858,7 @@ Settings → **Data Inputs** → **HTTP Event Collector** → **New Token** → 
 **2. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.73
+npm install -g chron-mcp@0.1.74
 chron connect splunk
 # For local Docker: URL = https://localhost:8088, Token = chron-test-token
 # For a self-signed local receiver only: chron connect splunk --insecure
@@ -861,7 +873,7 @@ The wizard prints the exact block to paste. For Claude Code, add to `~/.claude.j
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.73"],
+      "args": ["-y", "chron-mcp@0.1.74"],
       "env": {
         "CHRON_SPLUNK_URL": "https://localhost:8088",
         "CHRON_SPLUNK_TOKEN": "chron-test-token",
@@ -948,7 +960,7 @@ Open the DCR → **Overview** → **JSON view** → copy the `immutableId` field
 **5. Install the CLI and run the onboarding wizard**
 
 ```bash
-npm install -g chron-mcp@0.1.73
+npm install -g chron-mcp@0.1.74
 chron connect sentinel
 # Enter tenant ID, client ID, client secret, DCE URL, DCR immutable ID, and stream name
 # The wizard authenticates with Azure AD and sends a test event before saving
@@ -963,7 +975,7 @@ The wizard prints the exact block to paste. For Claude Code, add to `~/.claude.j
   "mcpServers": {
     "chron": {
       "command": "npx",
-      "args": ["-y", "chron-mcp@0.1.73"],
+      "args": ["-y", "chron-mcp@0.1.74"],
       "env": {
         "CHRON_SENTINEL_TENANT_ID": "<your-tenant-id>",
         "CHRON_SENTINEL_CLIENT_ID": "<your-client-id>",
@@ -1037,7 +1049,7 @@ All six must be set for events to flow. Token refresh is automatic (1-hour Azure
 For teams or remote use, run Chron as an HTTP server:
 
 ```bash
-CHRON_TRANSPORT=http CHRON_API_KEY=your-key PORT=3001 npx chron-mcp@0.1.73
+CHRON_TRANSPORT=http CHRON_API_KEY=your-key PORT=3001 npx chron-mcp@0.1.74
 ```
 
 Point your MCP config at the URL:

@@ -600,7 +600,7 @@ var require_package = __commonJS({
   "package.json"(exports2, module2) {
     module2.exports = {
       name: "chron-mcp",
-      version: "0.1.73",
+      version: "0.1.74",
       mcpName: "io.github.SirinivasK/chron",
       description: "Local timestamped audit logs for recorded AI interactions",
       repository: {
@@ -22598,7 +22598,9 @@ var init_mcp_config = __esm({
 var configuration_exports = {};
 __export(configuration_exports, {
   configurationPlan: () => configurationPlan,
-  runConfiguration: () => runConfiguration
+  planUninstallCleanup: () => planUninstallCleanup,
+  runConfiguration: () => runConfiguration,
+  runUninstallCleanup: () => runUninstallCleanup
 });
 function safePath(path) {
   path = (0, import_path7.resolve)(path);
@@ -22705,10 +22707,18 @@ function change(path, description, transform) {
   };
 }
 function allowedPaths(cwd) {
+  return /* @__PURE__ */ new Set([...globalPaths(), ...projectPaths(cwd)]);
+}
+function globalPaths() {
   return /* @__PURE__ */ new Set([
-    ...userMcpClientConfigs((0, import_os7.homedir)(), cwd, process.platform, process.env.APPDATA).map((c) => (0, import_path7.resolve)(c.path)),
+    ...userMcpClientConfigs((0, import_os7.homedir)(), (0, import_os7.homedir)(), process.platform, process.env.APPDATA).filter((c) => !c.name.includes("(project)")).map((c) => (0, import_path7.resolve)(c.path)),
     ...["CLAUDE.md", "AGENTS.md", ".codex/instructions.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".zshrc", ".bashrc"].map((p) => (0, import_path7.resolve)((0, import_os7.homedir)(), p)),
-    (0, import_path7.resolve)((0, import_os7.homedir)(), ".claude/settings.json"),
+    (0, import_path7.resolve)((0, import_os7.homedir)(), ".claude/settings.json")
+  ]);
+}
+function projectPaths(cwd) {
+  return /* @__PURE__ */ new Set([
+    (0, import_path7.resolve)((0, import_path7.join)(cwd, ".cursor", "mcp.json")),
     (0, import_path7.resolve)(cwd, "AGENTS.md"),
     (0, import_path7.resolve)(cwd, ".cursor/rules/chron.mdc")
   ]);
@@ -22857,6 +22867,181 @@ async function runConfiguration(args2, undo = false) {
   } finally {
     (0, import_fs8.closeSync)(fd);
     (0, import_fs8.unlinkSync)(lock);
+  }
+}
+function detectLingeringNativeHooks() {
+  const findings = [];
+  const settingsPath = (0, import_path7.resolve)((0, import_os7.homedir)(), ".claude/settings.json");
+  const settingsText = read(settingsPath);
+  if (settingsText) {
+    try {
+      const hooks = JSON.parse(settingsText)?.hooks ?? {};
+      for (const [event, entries] of Object.entries(hooks)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) for (const h of entry?.hooks ?? [])
+          if (typeof h?.command === "string" && /\bchron[ -]hook\b/.test(h.command))
+            findings.push(`${settingsPath}: ${event} hook "${h.command}" \u2014 manually configured, not removed`);
+      }
+    } catch {
+    }
+  }
+  const codexTomlPath = (0, import_path7.resolve)((0, import_os7.homedir)(), ".codex/config.toml");
+  const codexText = read(codexTomlPath);
+  if (codexText && /\bchron[ -]hook\b/.test(codexText))
+    findings.push(`${codexTomlPath}: references chron-hook \u2014 manually configured, not removed`);
+  return findings;
+}
+function planUninstallCleanup() {
+  try {
+    const dir = stateDir();
+    const files = (0, import_fs8.existsSync)(dir) ? (0, import_fs8.readdirSync)(dir).filter((x) => /^\d+-[0-9a-f-]+\.json$/.test(x)).sort() : [];
+    const preserved = [], toApply = [], receiptsToClose = [];
+    const global = globalPaths();
+    for (const file of files) {
+      const receiptPath = (0, import_path7.join)(dir, file);
+      let receipt;
+      try {
+        receipt = parseJson(read(receiptPath), "Configuration receipt");
+      } catch (e) {
+        preserved.push(`${receiptPath}: ${e.message}, left in place`);
+        continue;
+      }
+      if (receipt.schema !== 1 || !Array.isArray(receipt.changes) || typeof receipt.cwd !== "string") {
+        preserved.push(`${receiptPath}: unrecognized receipt format, left in place`);
+        continue;
+      }
+      const project = projectPaths(receipt.cwd);
+      let clean = true;
+      for (const c of receipt.changes) {
+        if (typeof c.after !== "string" || !(c.before === null || typeof c.before === "string") || !Number.isInteger(c.mode) || c.mode < 0 || c.mode > 511) {
+          preserved.push(`${c.path}: invalid receipt entry, left in place`);
+          clean = false;
+          continue;
+        }
+        if (!global.has(c.path)) {
+          if (project.has(c.path)) preserved.push(`${c.path}: project setup from ${receipt.cwd}, not touched by uninstall \u2014 run "chron unsetup --apply" from that directory`);
+          else preserved.push(`${c.path}: not a recognized Chron-owned path, left in place`);
+          clean = false;
+          continue;
+        }
+        let current;
+        try {
+          current = read(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not read (${e.message}), left in place`);
+          clean = false;
+          continue;
+        }
+        if (current === c.before) continue;
+        let modeMatches = false;
+        try {
+          modeMatches = ((0, import_fs8.lstatSync)(c.path).mode & 511) === c.mode;
+        } catch {
+        }
+        if (current !== c.after || !modeMatches) {
+          preserved.push(`${c.path}: edited since Chron configured it, preserving your changes`);
+          clean = false;
+          continue;
+        }
+        toApply.push({ ...c, before: c.after, after: c.before, description: "restore state before tracked setup" });
+      }
+      if (clean) receiptsToClose.push(receiptPath);
+    }
+    return { receiptCount: files.length, toApply, preserved, hooks: detectLingeringNativeHooks(), receiptsToClose };
+  } catch (e) {
+    return { receiptCount: 0, toApply: [], preserved: [], hooks: [], receiptsToClose: [], error: e?.message ?? String(e) };
+  }
+}
+async function runUninstallCleanup(apply = false) {
+  try {
+    const plan = planUninstallCleanup();
+    if (plan.error) {
+      process.stderr.write(`chron: uninstall cleanup could not complete (${plan.error}); package removal continues normally.
+`);
+      return;
+    }
+    const { toApply, receiptsToClose } = plan;
+    const removed = [];
+    const preserved = [...plan.hooks, ...plan.preserved];
+    if (plan.receiptCount === 0) {
+      process.stdout.write(preserved.length ? "chron: no tracked setup found.\n" : "chron: no tracked setup found; nothing to clean up.\n");
+      for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+      return;
+    }
+    if (!toApply.length) {
+      for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+      process.stdout.write("chron: no Chron-owned configuration needed removal.\n");
+      return;
+    }
+    if (!apply) {
+      process.stdout.write(`Uninstall cleanup preview: ${toApply.length} file(s) would be removed or restored, no file contents or credentials printed.
+`);
+      for (const c of toApply) process.stdout.write(`  ${c.after === null ? "remove" : "restore"} ${c.path}
+`);
+      for (const p of preserved) process.stdout.write(`chron: would preserve \u2014 ${p}
+`);
+      process.stdout.write("No files changed. Repeat with --apply to authorize these changes.\n");
+      return;
+    }
+    const dir = stateDir();
+    (0, import_fs8.mkdirSync)(dir, { recursive: true, mode: 448 });
+    safePath(dir);
+    const lock = (0, import_path7.join)(dir, ".lock");
+    let fd;
+    try {
+      fd = (0, import_fs8.openSync)(lock, import_fs8.constants.O_CREAT | import_fs8.constants.O_EXCL | import_fs8.constants.O_WRONLY | import_fs8.constants.O_NOFOLLOW, 384);
+    } catch {
+      process.stdout.write("chron: another configuration operation is in progress; skipping automatic cleanup.\n");
+      return;
+    }
+    try {
+      for (const c of toApply) {
+        let current;
+        try {
+          current = read(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not reread before removal (${e.message}), left in place`);
+          continue;
+        }
+        if (current !== c.before) {
+          preserved.push(`${c.path}: changed during cleanup, preserving it`);
+          continue;
+        }
+        try {
+          if (c.after === null) (0, import_fs8.unlinkSync)(safePath(c.path));
+          else atomicWrite(c.path, c.after, c.mode);
+          removed.push(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not remove (${e.message}), left in place`);
+        }
+      }
+      for (const p of receiptsToClose) {
+        try {
+          (0, import_fs8.renameSync)(p, p + ".undone");
+        } catch {
+        }
+      }
+    } finally {
+      (0, import_fs8.closeSync)(fd);
+      try {
+        (0, import_fs8.unlinkSync)(lock);
+      } catch {
+      }
+    }
+    for (const p of removed) process.stdout.write(`chron: removed Chron configuration from ${p}
+`);
+    for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+    process.stdout.write(`chron: uninstall cleanup done (${removed.length} removed, ${preserved.length} preserved). Your audit database and session history were not touched.
+`);
+  } catch (e) {
+    try {
+      process.stderr.write(`chron: uninstall cleanup could not complete (${e?.message}); package removal continues normally.
+`);
+    } catch {
+    }
   }
 }
 function legacyRemoval(cwd) {
@@ -27980,10 +28165,13 @@ async function computeCoverage(since, opts = {}) {
     else if (src === EVIDENCE_SOURCE.IMPORTED) partial.imported++;
     else if (src === EVIDENCE_SOURCE.TRANSCRIPT_BACKFILL) partial.transcript_backfill++;
   }
+  const uninstallPlan = planUninstallCleanup();
+  const uninstallReadiness = uninstallPlan.error ? { configured_files: 0, native_hooks: [], preserved: [] } : { configured_files: uninstallPlan.toApply.length, native_hooks: uninstallPlan.hooks, preserved: uninstallPlan.preserved };
   return {
     boundary: { first: global?.first ?? null, latest: global?.last ?? null, total_sessions: Number(global?.total ?? 0) },
     partial,
     tools: flagSilentTools(tools, global?.last ?? null, SILENT_AFTER_DAYS),
+    uninstall_readiness: uninstallReadiness,
     evidence_use: evidenceUse,
     // The overlap sentence is part of the caveat rather than a separate field
     // so it reaches --json consumers, who are the ones most likely to read the
@@ -28120,6 +28308,22 @@ function printCoverage(r) {
 `);
   }
   process.stdout.write("\n");
+  const { configured_files, native_hooks, preserved } = r.uninstall_readiness;
+  if (configured_files > 0 || native_hooks.length > 0 || preserved.length > 0) {
+    process.stdout.write(`${YELLOW7}Uninstall readiness${RESET10}
+`);
+    if (configured_files > 0) {
+      process.stdout.write(`  ${configured_files} Chron-configured file(s) present. npm cannot clean these up on uninstall.
+`);
+      process.stdout.write(`  Before uninstalling chron-mcp: ${CYAN6}chron unsetup --best-effort --apply${RESET10}
+`);
+    }
+    for (const h of native_hooks) process.stdout.write(`  ${DIM8}${h}${RESET10}
+`);
+    for (const p of preserved) process.stdout.write(`  ${DIM8}${p}${RESET10}
+`);
+    process.stdout.write("\n");
+  }
   const overlap = r.caveat.indexOf(OVERLAP_DISCLOSURE);
   process.stdout.write(`${DIM8}Coverage caveat
 `);
@@ -28154,6 +28358,7 @@ var init_coverage = __esm({
     init_evidence();
     init_mcp_config();
     init_report();
+    init_configuration();
     RESET10 = "\x1B[0m";
     BOLD9 = "\x1B[1m";
     DIM8 = "\x1B[2m";
@@ -28830,6 +29035,42 @@ ${BOLD10}chron doctor${RESET11}  ${DIM9}v${import_package3.version}${RESET11}${f
         fix: t.connectCommand
       });
       if (!jsonMode) warn2(`${t.name}`, `chron not configured \u2014 run: ${t.connectCommand}`);
+    }
+  }
+  const { planUninstallCleanup: planUninstallCleanup2 } = await Promise.resolve().then(() => (init_configuration(), configuration_exports));
+  const uninstallPlan = planUninstallCleanup2();
+  if (uninstallPlan.error) {
+    results.push({ pass: "warn", label: "Could not check uninstall readiness", detail: uninstallPlan.error });
+    if (!jsonMode) {
+      section("Uninstall readiness");
+      warn2("Could not check uninstall readiness", uninstallPlan.error);
+    }
+  } else {
+    const configuredCount = uninstallPlan.toApply.length;
+    const hooks = uninstallPlan.hooks;
+    const preservedFindings = uninstallPlan.preserved;
+    if (configuredCount > 0 || hooks.length > 0 || preservedFindings.length > 0) {
+      if (!jsonMode) section("Uninstall readiness");
+      if (configuredCount > 0) {
+        results.push({
+          pass: "warn",
+          label: `${configuredCount} Chron-configured file(s) would remain if chron-mcp is uninstalled now`,
+          detail: "npm has no uninstall hook that can clean these up automatically.",
+          fix: "Before uninstalling: chron unsetup --best-effort --apply"
+        });
+        if (!jsonMode) {
+          warn2(`${configuredCount} Chron-configured file(s) present`, "npm cannot clean these up automatically on uninstall");
+          info("  remedy", "before uninstalling, run: chron unsetup --best-effort --apply");
+        }
+      }
+      for (const h of hooks) {
+        results.push({ pass: "warn", label: "Native hook references chron-hook", detail: h, fix: "Remove it manually \u2014 Chron never writes or removes native hooks" });
+        if (!jsonMode) warn2("Native hook references chron-hook", h);
+      }
+      for (const p of preservedFindings) {
+        results.push({ pass: "warn", label: "Chron-tracked file needs attention", detail: p });
+        if (!jsonMode) warn2("Chron-tracked file needs attention", p);
+      }
     }
   }
   try {
@@ -36520,7 +36761,7 @@ init_policy();
 var import_package6 = __toESM(require_package());
 
 // src/cli/arguments.ts
-var configuration = { flags: "apply project shell-wrapper legacy", values: "client" };
+var configuration = { flags: "apply project shell-wrapper legacy best-effort", values: "client" };
 var COMMAND_OPTIONS = {
   help: {},
   version: {},
@@ -36686,7 +36927,8 @@ async function main() {
   validateCommandArguments(command, args);
   process.cwd();
   contentPolicy();
-  if (privacyEnabled() && ["reconcile", "backup", "restore", "evidence", "connect", "setup", "unsetup", "bootstrap", "update", "otel"].includes(command ?? "")) throw new ContentPolicyError();
+  const isBestEffortUninstall = command === "unsetup" && args.includes("--best-effort");
+  if (!isBestEffortUninstall && privacyEnabled() && ["reconcile", "backup", "restore", "evidence", "connect", "setup", "unsetup", "bootstrap", "update", "otel"].includes(command ?? "")) throw new ContentPolicyError();
   switch (command) {
     case void 0:
     case "help":
@@ -36810,8 +37052,13 @@ async function main() {
       break;
     }
     case "unsetup": {
-      const { runConfiguration: runConfiguration2 } = await Promise.resolve().then(() => (init_configuration(), configuration_exports));
-      await runConfiguration2(args, true);
+      if (args.includes("--best-effort")) {
+        const { runUninstallCleanup: runUninstallCleanup2 } = await Promise.resolve().then(() => (init_configuration(), configuration_exports));
+        await runUninstallCleanup2(args.includes("--apply"));
+      } else {
+        const { runConfiguration: runConfiguration2 } = await Promise.resolve().then(() => (init_configuration(), configuration_exports));
+        await runConfiguration2(args, true);
+      }
       break;
     }
     case "coverage": {

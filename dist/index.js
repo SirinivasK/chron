@@ -42413,7 +42413,7 @@ var init_time = __esm({
 var version4;
 var init_package = __esm({
   "package.json"() {
-    version4 = "0.1.73";
+    version4 = "0.1.74";
   }
 });
 
@@ -45504,7 +45504,9 @@ var init_mcp_config = __esm({
 var configuration_exports = {};
 __export(configuration_exports, {
   configurationPlan: () => configurationPlan,
-  runConfiguration: () => runConfiguration
+  planUninstallCleanup: () => planUninstallCleanup,
+  runConfiguration: () => runConfiguration,
+  runUninstallCleanup: () => runUninstallCleanup
 });
 function safePath(path) {
   path = (0, import_path6.resolve)(path);
@@ -45611,10 +45613,18 @@ function change(path, description, transform2) {
   };
 }
 function allowedPaths(cwd) {
+  return /* @__PURE__ */ new Set([...globalPaths(), ...projectPaths(cwd)]);
+}
+function globalPaths() {
   return /* @__PURE__ */ new Set([
-    ...userMcpClientConfigs((0, import_os5.homedir)(), cwd, process.platform, process.env.APPDATA).map((c) => (0, import_path6.resolve)(c.path)),
+    ...userMcpClientConfigs((0, import_os5.homedir)(), (0, import_os5.homedir)(), process.platform, process.env.APPDATA).filter((c) => !c.name.includes("(project)")).map((c) => (0, import_path6.resolve)(c.path)),
     ...["CLAUDE.md", "AGENTS.md", ".codex/instructions.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".zshrc", ".bashrc"].map((p) => (0, import_path6.resolve)((0, import_os5.homedir)(), p)),
-    (0, import_path6.resolve)((0, import_os5.homedir)(), ".claude/settings.json"),
+    (0, import_path6.resolve)((0, import_os5.homedir)(), ".claude/settings.json")
+  ]);
+}
+function projectPaths(cwd) {
+  return /* @__PURE__ */ new Set([
+    (0, import_path6.resolve)((0, import_path6.join)(cwd, ".cursor", "mcp.json")),
     (0, import_path6.resolve)(cwd, "AGENTS.md"),
     (0, import_path6.resolve)(cwd, ".cursor/rules/chron.mdc")
   ]);
@@ -45763,6 +45773,181 @@ async function runConfiguration(args, undo = false) {
   } finally {
     (0, import_fs8.closeSync)(fd);
     (0, import_fs8.unlinkSync)(lock);
+  }
+}
+function detectLingeringNativeHooks() {
+  const findings = [];
+  const settingsPath = (0, import_path6.resolve)((0, import_os5.homedir)(), ".claude/settings.json");
+  const settingsText = read(settingsPath);
+  if (settingsText) {
+    try {
+      const hooks = JSON.parse(settingsText)?.hooks ?? {};
+      for (const [event, entries] of Object.entries(hooks)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) for (const h of entry?.hooks ?? [])
+          if (typeof h?.command === "string" && /\bchron[ -]hook\b/.test(h.command))
+            findings.push(`${settingsPath}: ${event} hook "${h.command}" \u2014 manually configured, not removed`);
+      }
+    } catch {
+    }
+  }
+  const codexTomlPath = (0, import_path6.resolve)((0, import_os5.homedir)(), ".codex/config.toml");
+  const codexText = read(codexTomlPath);
+  if (codexText && /\bchron[ -]hook\b/.test(codexText))
+    findings.push(`${codexTomlPath}: references chron-hook \u2014 manually configured, not removed`);
+  return findings;
+}
+function planUninstallCleanup() {
+  try {
+    const dir = stateDir();
+    const files = (0, import_fs8.existsSync)(dir) ? (0, import_fs8.readdirSync)(dir).filter((x) => /^\d+-[0-9a-f-]+\.json$/.test(x)).sort() : [];
+    const preserved = [], toApply = [], receiptsToClose = [];
+    const global2 = globalPaths();
+    for (const file of files) {
+      const receiptPath = (0, import_path6.join)(dir, file);
+      let receipt;
+      try {
+        receipt = parseJson(read(receiptPath), "Configuration receipt");
+      } catch (e) {
+        preserved.push(`${receiptPath}: ${e.message}, left in place`);
+        continue;
+      }
+      if (receipt.schema !== 1 || !Array.isArray(receipt.changes) || typeof receipt.cwd !== "string") {
+        preserved.push(`${receiptPath}: unrecognized receipt format, left in place`);
+        continue;
+      }
+      const project = projectPaths(receipt.cwd);
+      let clean = true;
+      for (const c of receipt.changes) {
+        if (typeof c.after !== "string" || !(c.before === null || typeof c.before === "string") || !Number.isInteger(c.mode) || c.mode < 0 || c.mode > 511) {
+          preserved.push(`${c.path}: invalid receipt entry, left in place`);
+          clean = false;
+          continue;
+        }
+        if (!global2.has(c.path)) {
+          if (project.has(c.path)) preserved.push(`${c.path}: project setup from ${receipt.cwd}, not touched by uninstall \u2014 run "chron unsetup --apply" from that directory`);
+          else preserved.push(`${c.path}: not a recognized Chron-owned path, left in place`);
+          clean = false;
+          continue;
+        }
+        let current;
+        try {
+          current = read(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not read (${e.message}), left in place`);
+          clean = false;
+          continue;
+        }
+        if (current === c.before) continue;
+        let modeMatches = false;
+        try {
+          modeMatches = ((0, import_fs8.lstatSync)(c.path).mode & 511) === c.mode;
+        } catch {
+        }
+        if (current !== c.after || !modeMatches) {
+          preserved.push(`${c.path}: edited since Chron configured it, preserving your changes`);
+          clean = false;
+          continue;
+        }
+        toApply.push({ ...c, before: c.after, after: c.before, description: "restore state before tracked setup" });
+      }
+      if (clean) receiptsToClose.push(receiptPath);
+    }
+    return { receiptCount: files.length, toApply, preserved, hooks: detectLingeringNativeHooks(), receiptsToClose };
+  } catch (e) {
+    return { receiptCount: 0, toApply: [], preserved: [], hooks: [], receiptsToClose: [], error: e?.message ?? String(e) };
+  }
+}
+async function runUninstallCleanup(apply = false) {
+  try {
+    const plan = planUninstallCleanup();
+    if (plan.error) {
+      process.stderr.write(`chron: uninstall cleanup could not complete (${plan.error}); package removal continues normally.
+`);
+      return;
+    }
+    const { toApply, receiptsToClose } = plan;
+    const removed = [];
+    const preserved = [...plan.hooks, ...plan.preserved];
+    if (plan.receiptCount === 0) {
+      process.stdout.write(preserved.length ? "chron: no tracked setup found.\n" : "chron: no tracked setup found; nothing to clean up.\n");
+      for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+      return;
+    }
+    if (!toApply.length) {
+      for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+      process.stdout.write("chron: no Chron-owned configuration needed removal.\n");
+      return;
+    }
+    if (!apply) {
+      process.stdout.write(`Uninstall cleanup preview: ${toApply.length} file(s) would be removed or restored, no file contents or credentials printed.
+`);
+      for (const c of toApply) process.stdout.write(`  ${c.after === null ? "remove" : "restore"} ${c.path}
+`);
+      for (const p of preserved) process.stdout.write(`chron: would preserve \u2014 ${p}
+`);
+      process.stdout.write("No files changed. Repeat with --apply to authorize these changes.\n");
+      return;
+    }
+    const dir = stateDir();
+    (0, import_fs8.mkdirSync)(dir, { recursive: true, mode: 448 });
+    safePath(dir);
+    const lock = (0, import_path6.join)(dir, ".lock");
+    let fd;
+    try {
+      fd = (0, import_fs8.openSync)(lock, import_fs8.constants.O_CREAT | import_fs8.constants.O_EXCL | import_fs8.constants.O_WRONLY | import_fs8.constants.O_NOFOLLOW, 384);
+    } catch {
+      process.stdout.write("chron: another configuration operation is in progress; skipping automatic cleanup.\n");
+      return;
+    }
+    try {
+      for (const c of toApply) {
+        let current;
+        try {
+          current = read(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not reread before removal (${e.message}), left in place`);
+          continue;
+        }
+        if (current !== c.before) {
+          preserved.push(`${c.path}: changed during cleanup, preserving it`);
+          continue;
+        }
+        try {
+          if (c.after === null) (0, import_fs8.unlinkSync)(safePath(c.path));
+          else atomicWrite(c.path, c.after, c.mode);
+          removed.push(c.path);
+        } catch (e) {
+          preserved.push(`${c.path}: could not remove (${e.message}), left in place`);
+        }
+      }
+      for (const p of receiptsToClose) {
+        try {
+          (0, import_fs8.renameSync)(p, p + ".undone");
+        } catch {
+        }
+      }
+    } finally {
+      (0, import_fs8.closeSync)(fd);
+      try {
+        (0, import_fs8.unlinkSync)(lock);
+      } catch {
+      }
+    }
+    for (const p of removed) process.stdout.write(`chron: removed Chron configuration from ${p}
+`);
+    for (const p of preserved) process.stdout.write(`chron: preserved \u2014 ${p}
+`);
+    process.stdout.write(`chron: uninstall cleanup done (${removed.length} removed, ${preserved.length} preserved). Your audit database and session history were not touched.
+`);
+  } catch (e) {
+    try {
+      process.stderr.write(`chron: uninstall cleanup could not complete (${e?.message}); package removal continues normally.
+`);
+    } catch {
+    }
   }
 }
 function legacyRemoval(cwd) {
@@ -61948,9 +62133,9 @@ var require_side_channel = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/qs/lib/formats.js
+// node_modules/qs/lib/formats.js
 var require_formats2 = __commonJS({
-  "node_modules/body-parser/node_modules/qs/lib/formats.js"(exports2, module2) {
+  "node_modules/qs/lib/formats.js"(exports2, module2) {
     "use strict";
     var replace = String.prototype.replace;
     var percentTwenties = /%20/g;
@@ -61974,9 +62159,9 @@ var require_formats2 = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/qs/lib/utils.js
+// node_modules/qs/lib/utils.js
 var require_utils2 = __commonJS({
-  "node_modules/body-parser/node_modules/qs/lib/utils.js"(exports2, module2) {
+  "node_modules/qs/lib/utils.js"(exports2, module2) {
     "use strict";
     var formats = require_formats2();
     var getSideChannel = require_side_channel();
@@ -62528,9 +62713,9 @@ var require_utils2 = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/qs/lib/stringify.js
+// node_modules/qs/lib/stringify.js
 var require_stringify = __commonJS({
-  "node_modules/body-parser/node_modules/qs/lib/stringify.js"(exports2, module2) {
+  "node_modules/qs/lib/stringify.js"(exports2, module2) {
     "use strict";
     var getSideChannel = require_side_channel();
     var utils = require_utils2();
@@ -62853,9 +63038,9 @@ var require_stringify = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/qs/lib/parse.js
+// node_modules/qs/lib/parse.js
 var require_parse = __commonJS({
-  "node_modules/body-parser/node_modules/qs/lib/parse.js"(exports2, module2) {
+  "node_modules/qs/lib/parse.js"(exports2, module2) {
     "use strict";
     var getSideChannel = require_side_channel();
     var utils = require_utils2();
@@ -63317,9 +63502,9 @@ var require_parse = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/qs/lib/index.js
+// node_modules/qs/lib/index.js
 var require_lib2 = __commonJS({
-  "node_modules/body-parser/node_modules/qs/lib/index.js"(exports2, module2) {
+  "node_modules/qs/lib/index.js"(exports2, module2) {
     "use strict";
     var stringify = require_stringify();
     var parse3 = require_parse();
@@ -65569,1390 +65754,13 @@ var require_init = __commonJS({
   }
 });
 
-// node_modules/qs/lib/formats.js
-var require_formats3 = __commonJS({
-  "node_modules/qs/lib/formats.js"(exports2, module2) {
-    "use strict";
-    var replace = String.prototype.replace;
-    var percentTwenties = /%20/g;
-    var Format = {
-      RFC1738: "RFC1738",
-      RFC3986: "RFC3986"
-    };
-    module2.exports = {
-      "default": Format.RFC3986,
-      formatters: {
-        RFC1738: function(value) {
-          return replace.call(value, percentTwenties, "+");
-        },
-        RFC3986: function(value) {
-          return String(value);
-        }
-      },
-      RFC1738: Format.RFC1738,
-      RFC3986: Format.RFC3986
-    };
-  }
-});
-
-// node_modules/qs/lib/utils.js
-var require_utils3 = __commonJS({
-  "node_modules/qs/lib/utils.js"(exports2, module2) {
-    "use strict";
-    var formats = require_formats3();
-    var getSideChannel = require_side_channel();
-    var defineProperty = require_es_define_property();
-    var has = Object.prototype.hasOwnProperty;
-    var isArray = Array.isArray;
-    var objectToString = Object.prototype.toString;
-    var overflowChannel = getSideChannel();
-    var markOverflow = function markOverflow2(obj, maxIndex) {
-      overflowChannel.set(obj, maxIndex);
-      return obj;
-    };
-    var isOverflow = function isOverflow2(obj) {
-      return overflowChannel.has(obj);
-    };
-    var getMaxIndex = function getMaxIndex2(obj) {
-      return overflowChannel.get(obj);
-    };
-    var setMaxIndex = function setMaxIndex2(obj, maxIndex) {
-      overflowChannel.set(obj, maxIndex);
-    };
-    var conflictChannel = getSideChannel();
-    var markConflict = function markConflict2(obj, maxIndex) {
-      conflictChannel.set(obj, maxIndex);
-      return obj;
-    };
-    var isConflict = function isConflict2(obj) {
-      return conflictChannel.has(obj);
-    };
-    var getConflictIndex = function getConflictIndex2(obj) {
-      return conflictChannel.get(obj);
-    };
-    var namedOverflowChannel = getSideChannel();
-    var markNamedOverflow = function markNamedOverflow2(obj) {
-      namedOverflowChannel.set(obj, true);
-    };
-    var isIndexKey = function isIndexKey2(key) {
-      var index = parseInt(key, 10);
-      return String(index) === key && index >= 0;
-    };
-    var hexTable = (function() {
-      var array3 = [];
-      for (var i = 0; i < 256; ++i) {
-        array3[array3.length] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
-      }
-      return array3;
-    })();
-    var arrayIndices = function arrayIndices2(arr) {
-      var keys = Object.keys(arr);
-      var indices = [];
-      for (var i = 0; i < keys.length; ++i) {
-        var index = parseInt(keys[i], 10);
-        if (String(index) === keys[i] && index >= 0 && index < arr.length) {
-          indices[indices.length] = index;
-        }
-      }
-      return indices;
-    };
-    var compactQueue = function compactQueue2(queue) {
-      while (queue.length > 1) {
-        var item = queue.pop();
-        var obj = item.obj[item.prop];
-        if (isArray(obj)) {
-          var compacted = [];
-          var indices = arrayIndices(obj);
-          for (var j = 0; j < indices.length; ++j) {
-            if (typeof obj[indices[j]] !== "undefined") {
-              compacted[compacted.length] = obj[indices[j]];
-            }
-          }
-          item.obj[item.prop] = compacted;
-        }
-      }
-    };
-    var arrayToObject = function arrayToObject2(source, options) {
-      var obj = options && options.plainObjects ? { __proto__: null } : {};
-      var indices = arrayIndices(source);
-      for (var i = 0; i < indices.length; ++i) {
-        if (typeof source[indices[i]] !== "undefined") {
-          obj[indices[i]] = source[indices[i]];
-        }
-      }
-      return obj;
-    };
-    var setProperty = function setProperty2(obj, key, value) {
-      if (key === "__proto__" && defineProperty) {
-        defineProperty(obj, key, {
-          configurable: true,
-          enumerable: true,
-          value,
-          writable: true
-        });
-      } else {
-        obj[key] = value;
-      }
-    };
-    var maxNumericIndex = function maxNumericIndex2(obj, min) {
-      var max = min;
-      var keys = Object.keys(obj);
-      for (var i = 0; i < keys.length; ++i) {
-        var num = parseInt(keys[i], 10);
-        if (String(num) === keys[i] && num > max) {
-          max = num;
-        }
-      }
-      return max;
-    };
-    var countElements = function countElements2(arr) {
-      var count = 0;
-      for (var i = 0; i < arr.length; ++i) {
-        if (has.call(arr, i)) {
-          count += 1;
-        }
-      }
-      return count;
-    };
-    var limitedPair = function limitedPair2(first, second, options) {
-      var pair = [first, second];
-      if (options && typeof options.arrayLimit === "number" && pair.length > options.arrayLimit) {
-        if (options.throwOnLimitExceeded) {
-          throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-        }
-        return markOverflow(arrayToObject(pair, options), 1);
-      }
-      return pair;
-    };
-    var isOpaqueObject = function isOpaqueObject2(value) {
-      return !!value && typeof value === "object" && !isArray(value) && objectToString.call(value) !== "[object Object]";
-    };
-    var mergeIntoOverflow = function mergeIntoOverflow2(merge3, target, source, options, merging) {
-      var keys = Object.keys(source);
-      for (var i = 0; i < keys.length; i++) {
-        var key = keys[i];
-        var item = source[key];
-        if (has.call(target, key)) {
-          var targetItem = target[key];
-          if (targetItem && typeof targetItem === "object" && item && typeof item === "object") {
-            setProperty(target, key, merge3(targetItem, item, options, merging));
-          } else {
-            var next = getMaxIndex(target) + 1;
-            target[next] = item;
-            setMaxIndex(target, next);
-          }
-        } else {
-          setProperty(target, key, item);
-          if (!isIndexKey(key)) {
-            markNamedOverflow(target);
-          } else if (parseInt(key, 10) > getMaxIndex(target)) {
-            setMaxIndex(target, parseInt(key, 10));
-          }
-        }
-      }
-      return target;
-    };
-    var arrayLikeOverflowTarget = function arrayLikeOverflowTarget2(target, source, options) {
-      if (!isArray(source)) {
-        if (!isOverflow(source) || isConflict(target)) {
-          return void 0;
-        }
-        if (isArray(target)) {
-          return markOverflow(arrayToObject(target, options), target.length - 1);
-        }
-      }
-      return isOverflow(target) && !namedOverflowChannel.has(target) ? target : void 0;
-    };
-    var mergeOnce = function mergeOnce2(merge3, target, source, options, merging) {
-      var inProgress = merging.get(target) || [];
-      for (var i = 0; i < inProgress.length; i++) {
-        if (inProgress[i] === source) {
-          return target;
-        }
-      }
-      inProgress[inProgress.length] = source;
-      merging.set(target, inProgress);
-      var merged = merge3(target, source, options, merging, true);
-      inProgress.length -= 1;
-      return merged;
-    };
-    var merge2 = function merge3(target, source, options, merging, entered) {
-      if (typeof source === "undefined") {
-        return target;
-      }
-      if (source === null || typeof source !== "object" && typeof source !== "function" || isOpaqueObject(source)) {
-        if (isArray(target)) {
-          var nextIndex = target.length;
-          if (options && typeof options.arrayLimit === "number" && target.length >= options.arrayLimit && countElements(target) >= options.arrayLimit) {
-            if (options.throwOnLimitExceeded) {
-              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-            }
-            return markOverflow(arrayToObject(target.concat(source), options), nextIndex);
-          }
-          target[nextIndex] = source;
-        } else if (target && typeof target === "object" && !isOpaqueObject(target)) {
-          if (isOverflow(target)) {
-            var newIndex = getMaxIndex(target) + 1;
-            target[newIndex] = source;
-            setMaxIndex(target, newIndex);
-          } else if (options && options.strictMerge && isConflict(target)) {
-            var nextConflict = getConflictIndex(target) + 1;
-            if (options.throwOnLimitExceeded && typeof options.arrayLimit === "number" && nextConflict >= options.arrayLimit) {
-              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-            }
-            target[nextConflict] = source;
-            markConflict(target, nextConflict);
-          } else if (options && options.strictMerge) {
-            var conflict = limitedPair(target, source, options);
-            return isArray(conflict) ? markConflict(conflict, 1) : conflict;
-          } else if (isOpaqueObject(source)) {
-            return limitedPair(target, source, options);
-          } else if (source !== null && source !== "" && (options && (options.plainObjects || options.allowPrototypes) || !has.call(Object.prototype, source))) {
-            target[source] = true;
-          }
-        } else {
-          return limitedPair(target, source, options);
-        }
-        return target;
-      }
-      if (!target || typeof target !== "object" || isOpaqueObject(target)) {
-        if (isOverflow(source)) {
-          var shift = has.call(source, 0) ? 1 : 0;
-          var sourceKeys = Object.keys(source);
-          var result = options && options.plainObjects ? { __proto__: null, 0: target } : { 0: target };
-          for (var m = 0; m < sourceKeys.length; m++) {
-            var oldKey = parseInt(sourceKeys[m], 10);
-            result[oldKey + shift] = source[sourceKeys[m]];
-          }
-          return markOverflow(result, getMaxIndex(source) + shift);
-        }
-        var combined = [target].concat(source);
-        if (options && typeof options.arrayLimit === "number" && countElements(combined) > options.arrayLimit) {
-          if (options.throwOnLimitExceeded) {
-            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-          }
-          return markOverflow(arrayToObject(combined, options), combined.length - 1);
-        }
-        if (options && options.strictMerge && !isArray(source)) {
-          markConflict(combined, combined.length - 1);
-        }
-        return combined;
-      }
-      if (merging && !entered) {
-        return mergeOnce(merge3, target, source, options, merging);
-      }
-      var overflowTarget = arrayLikeOverflowTarget(target, source, options);
-      if (overflowTarget) {
-        return mergeIntoOverflow(merge3, overflowTarget, source, options, merging);
-      }
-      var mergeTarget = isArray(target) && !isArray(source) ? arrayToObject(target, options) : target;
-      if (mergeTarget !== target && isConflict(target)) {
-        markConflict(mergeTarget, target.length - 1);
-      }
-      if (isArray(target) && isArray(source)) {
-        Object.keys(source).forEach(function(i) {
-          var item = source[i];
-          if (has.call(target, i)) {
-            var targetItem = target[i];
-            if (targetItem && typeof targetItem === "object" && item && typeof item === "object") {
-              target[i] = merge3(targetItem, item, options, merging);
-            } else {
-              target[target.length] = item;
-            }
-          } else {
-            target[i] = item;
-          }
-        });
-        if (options && typeof options.arrayLimit === "number" && target.length > options.arrayLimit && countElements(target) > options.arrayLimit) {
-          if (options.throwOnLimitExceeded) {
-            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-          }
-          return markOverflow(arrayToObject(target, options), target.length - 1);
-        }
-        return target;
-      }
-      return Object.keys(source).reduce(function(acc, key) {
-        var value = source[key];
-        if (has.call(acc, key)) {
-          setProperty(acc, key, merge3(acc[key], value, options, merging));
-        } else {
-          setProperty(acc, key, value);
-        }
-        if (isOverflow(source) && !isOverflow(acc)) {
-          markOverflow(acc, maxNumericIndex(acc, getMaxIndex(source)));
-        }
-        if (isOverflow(acc)) {
-          markNamedOverflow(acc);
-          if (isIndexKey(key) && parseInt(key, 10) > getMaxIndex(acc)) {
-            setMaxIndex(acc, parseInt(key, 10));
-          }
-        }
-        if (isConflict(acc)) {
-          var conflictKey = parseInt(key, 10);
-          if (String(conflictKey) === key && conflictKey > getConflictIndex(acc)) {
-            markConflict(acc, conflictKey);
-          }
-        }
-        return acc;
-      }, mergeTarget);
-    };
-    var assign = function assignSingleSource(target, source) {
-      return Object.keys(source).reduce(function(acc, key) {
-        setProperty(acc, key, source[key]);
-        return acc;
-      }, target);
-    };
-    var decode4 = function(str2, defaultDecoder, charset) {
-      if (typeof str2 === "string" && str2.indexOf("%") === -1) {
-        return str2.indexOf("+") === -1 ? str2 : str2.replace(/\+/g, " ");
-      }
-      var strWithoutPlus = str2.replace(/\+/g, " ");
-      if (charset === "iso-8859-1") {
-        return strWithoutPlus.replace(/%[0-9a-f]{2}/gi, unescape);
-      }
-      try {
-        return decodeURIComponent(strWithoutPlus);
-      } catch (e) {
-        return strWithoutPlus;
-      }
-    };
-    var hasToPrimitive = typeof Symbol === "function" && typeof Symbol.toPrimitive === "symbol";
-    var arrayJoin = Array.prototype.join;
-    var arrayToString = Array.prototype.toString;
-    var toCoercible = function toCoercible2(value, joining) {
-      if (typeof value === "symbol") {
-        return Symbol.prototype.toString.call(value);
-      }
-      if (!value || typeof value !== "object" && typeof value !== "function") {
-        return value;
-      }
-      if (hasToPrimitive && value[Symbol.toPrimitive] != null) {
-        return value;
-      }
-      if (isArray(value) && value.toString === arrayToString && value.join === arrayJoin) {
-        var ancestors = joining || getSideChannel();
-        if (ancestors.has(value)) {
-          return "";
-        }
-        ancestors.set(value, true);
-        var copy;
-        for (var i = 0; i < value.length; i += 1) {
-          var item = value[i];
-          var coerced = toCoercible2(item, ancestors);
-          if (!copy && coerced !== item) {
-            copy = [];
-            for (var j = 0; j < i; j += 1) {
-              copy[j] = value[j];
-            }
-          }
-          if (copy) {
-            copy[i] = coerced;
-          }
-        }
-        ancestors["delete"](value);
-        return copy || value;
-      }
-      if (typeof value.toString === "function") {
-        return value;
-      }
-      var valueOf = value.valueOf;
-      if (typeof valueOf === "function") {
-        var primitive = valueOf.call(value);
-        if (!primitive || typeof primitive !== "object" && typeof primitive !== "function") {
-          return String(primitive);
-        }
-      }
-      return objectToString.call(value);
-    };
-    var limit = 1024;
-    var reservedChar = /[^\w.-]/;
-    var isUnreserved = function isUnreserved2(c) {
-      return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c === 45 || c === 46 || c === 95;
-    };
-    var encode4 = function encode5(str2, defaultEncoder, charset, kind, format) {
-      if (str2.length === 0 && (typeof str2 === "string" || isArray(str2))) {
-        return str2;
-      }
-      var string4 = str2;
-      if (typeof str2 === "symbol") {
-        string4 = Symbol.prototype.toString.call(str2);
-      } else if (typeof str2 !== "string") {
-        string4 = String(toCoercible(str2));
-      }
-      if (charset === "iso-8859-1") {
-        return escape(string4).replace(/%u(D[89AB][0-9A-F]{2})%u(D[C-F][0-9A-F]{2})|%u([0-9A-F]{4})/gi, function($0, high, low, unit) {
-          var codePoint;
-          if (high) {
-            codePoint = 65536 + (parseInt(high, 16) - 55296 << 10) + (parseInt(low, 16) - 56320);
-          } else {
-            codePoint = parseInt(unit, 16);
-            if (codePoint >= 55296 && codePoint <= 57343) {
-              codePoint = 65533;
-            }
-          }
-          return "%26%23" + codePoint + "%3B";
-        }).replace(/\+/g, "%2B");
-      }
-      var start = 0;
-      if (string4.length > 16) {
-        start = string4.search(reservedChar);
-        if (start === -1) {
-          start = string4.length;
-        }
-      } else {
-        while (start < string4.length && isUnreserved(string4.charCodeAt(start))) {
-          start += 1;
-        }
-      }
-      if (start === string4.length) {
-        return string4;
-      }
-      var out = string4.slice(0, start);
-      for (var j = start; j < string4.length; j += limit) {
-        var segment = string4.slice(j, j + limit);
-        if (j + limit < string4.length) {
-          var last = segment.charCodeAt(segment.length - 1);
-          if (last >= 55296 && last <= 56319) {
-            segment = segment.slice(0, -1);
-            j -= 1;
-          }
-        }
-        var arr = string4.length >= limit ? [] : null;
-        for (var i = 0; i < segment.length; ++i) {
-          var c = segment.charCodeAt(i);
-          var piece;
-          if (c === 45 || c === 46 || c === 95 || c === 126 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || format === formats.RFC1738 && (c === 40 || c === 41)) {
-            piece = segment.charAt(i);
-          } else if (c < 128) {
-            piece = hexTable[c];
-          } else if (c < 2048) {
-            piece = hexTable[192 | c >> 6] + hexTable[128 | c & 63];
-          } else if (c < 55296 || c >= 57344) {
-            piece = hexTable[224 | c >> 12] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
-          } else {
-            var next = segment.charCodeAt(i + 1);
-            if (c <= 56319 && next >= 56320 && next <= 57343) {
-              i += 1;
-              c = 65536 + ((c & 1023) << 10 | next & 1023);
-              piece = hexTable[240 | c >> 18] + hexTable[128 | c >> 12 & 63] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
-            } else {
-              piece = "%EF%BF%BD";
-            }
-          }
-          if (arr) {
-            arr[arr.length] = piece;
-          } else {
-            out += piece;
-          }
-        }
-        if (arr) {
-          out += arr.join("");
-        }
-      }
-      return out;
-    };
-    var compact = function compact2(value) {
-      var queue = [{ obj: { o: value }, prop: "o" }];
-      var refs = getSideChannel();
-      for (var i = 0; i < queue.length; ++i) {
-        var item = queue[i];
-        var obj = item.obj[item.prop];
-        var keys = Object.keys(obj);
-        for (var j = 0; j < keys.length; ++j) {
-          var key = keys[j];
-          var val = obj[key];
-          if (typeof val === "object" && val !== null && !refs.has(val)) {
-            queue[queue.length] = { obj, prop: key };
-            refs.set(val, true);
-          }
-        }
-      }
-      compactQueue(queue);
-      return value;
-    };
-    var isRegExp = function isRegExp2(obj) {
-      return Object.prototype.toString.call(obj) === "[object RegExp]";
-    };
-    var isBuffer = function isBuffer2(obj) {
-      if (!obj || typeof obj !== "object") {
-        return false;
-      }
-      return !!(obj.constructor && typeof obj.constructor.isBuffer === "function" && obj.constructor.isBuffer(obj));
-    };
-    var isPrimitive = function isPrimitive2(value) {
-      return value === null || typeof value !== "object" && typeof value !== "function";
-    };
-    var appendOverflow = function appendOverflow2(target, offset, source) {
-      var keys = Object.keys(source);
-      for (var i = 0; i < keys.length; ++i) {
-        target[offset + parseInt(keys[i], 10)] = source[keys[i]];
-      }
-      return markOverflow(target, offset + getMaxIndex(source));
-    };
-    var combine = function combine2(a, b, arrayLimit, plainObjects, throwOnLimitExceeded) {
-      if (isOverflow(a)) {
-        if (throwOnLimitExceeded) {
-          throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-        }
-        if (isOverflow(b)) {
-          return appendOverflow(a, getMaxIndex(a) + 1, b);
-        }
-        var bValues = isArray(b) ? b : [b];
-        var newIndex = getMaxIndex(a);
-        for (var i = 0; i < bValues.length; ++i) {
-          newIndex += 1;
-          a[newIndex] = bValues[i];
-        }
-        setMaxIndex(a, newIndex);
-        return a;
-      }
-      if (isOverflow(b)) {
-        var head = [].concat(a);
-        return appendOverflow(arrayToObject(head, { plainObjects }), head.length, b);
-      }
-      var result = isPrimitive(a) && isPrimitive(b) ? [a, b] : [].concat(a, b);
-      if (result.length > arrayLimit) {
-        if (throwOnLimitExceeded) {
-          throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-        }
-        return markOverflow(arrayToObject(result, { plainObjects }), result.length - 1);
-      }
-      return result;
-    };
-    var maybeMap = function maybeMap2(val, fn) {
-      if (isArray(val)) {
-        var mapped = [];
-        for (var i = 0; i < val.length; i += 1) {
-          mapped[mapped.length] = fn(val[i]);
-        }
-        return mapped;
-      }
-      return fn(val);
-    };
-    module2.exports = {
-      arrayToObject,
-      assign,
-      combine,
-      compact,
-      decode: decode4,
-      encode: encode4,
-      isBuffer,
-      isOverflow,
-      isPrimitive,
-      isRegExp,
-      markOverflow,
-      maybeMap,
-      merge: merge2,
-      setProperty,
-      toCoercible
-    };
-  }
-});
-
-// node_modules/qs/lib/stringify.js
-var require_stringify2 = __commonJS({
-  "node_modules/qs/lib/stringify.js"(exports2, module2) {
-    "use strict";
-    var getSideChannel = require_side_channel();
-    var utils = require_utils3();
-    var formats = require_formats3();
-    var has = Object.prototype.hasOwnProperty;
-    var arrayPrefixGenerators = {
-      brackets: function brackets(prefix) {
-        return prefix + "[]";
-      },
-      comma: "comma",
-      indices: function indices(prefix, key) {
-        return prefix + "[" + key + "]";
-      },
-      repeat: function repeat(prefix) {
-        return prefix;
-      }
-    };
-    var isArray = Array.isArray;
-    var push = Array.prototype.push;
-    var pushToArray = function(arr, valueOrArray) {
-      push.apply(arr, isArray(valueOrArray) ? valueOrArray : [valueOrArray]);
-    };
-    var toISO = Date.prototype.toISOString;
-    var arrayJoin = Array.prototype.join;
-    var arrayToString = Array.prototype.toString;
-    var serializeJoinedDates = function serializeJoinedDates2(value, serializeDate, ancestors) {
-      if (value instanceof Date) {
-        return serializeDate(value);
-      }
-      if (!isArray(value) || value.toString !== arrayToString || value.join !== arrayJoin) {
-        return value;
-      }
-      var joining = ancestors || getSideChannel();
-      if (joining.has(value)) {
-        return "";
-      }
-      joining.set(value, true);
-      var copy;
-      for (var i = 0; i < value.length; i += 1) {
-        var serialized = serializeJoinedDates2(value[i], serializeDate, joining);
-        if (!copy && serialized !== value[i]) {
-          copy = [];
-          for (var j = 0; j < i; j += 1) {
-            copy[j] = value[j];
-          }
-        }
-        if (copy) {
-          copy[i] = serialized;
-        }
-      }
-      joining["delete"](value);
-      return copy || value;
-    };
-    var defaultFormat = formats["default"];
-    var defaults = {
-      addQueryPrefix: false,
-      allowDots: false,
-      allowEmptyArrays: false,
-      arrayFormat: "indices",
-      charset: "utf-8",
-      charsetSentinel: false,
-      commaRoundTrip: false,
-      delimiter: "&",
-      encode: true,
-      encodeDotInKeys: false,
-      encoder: utils.encode,
-      encodeValuesOnly: false,
-      filter: void 0,
-      format: defaultFormat,
-      formatter: formats.formatters[defaultFormat],
-      // deprecated
-      indices: false,
-      serializeDate: function serializeDate(date3) {
-        return toISO.call(date3);
-      },
-      skipNulls: false,
-      strictNullHandling: false
-    };
-    var isNonNullishPrimitive = function isNonNullishPrimitive2(v) {
-      return typeof v === "string" || typeof v === "number" || typeof v === "boolean" || typeof v === "symbol" || typeof v === "bigint";
-    };
-    var cannotCycle = function cannotCycle2(value, filter) {
-      return typeof filter !== "function" && (!value || typeof value !== "object" && typeof value !== "function");
-    };
-    var encodeKeysOnly = function encodeKeysOnly2(encoder, encodedValue) {
-      return function(str2, defaultEncoder, charset, type, format) {
-        return type === "value" && str2 === encodedValue ? str2 : encoder(str2, defaultEncoder, charset, type, format);
-      };
-    };
-    var stringify = function stringify2(object4, prefix, generateArrayPrefix, commaRoundTrip, allowEmptyArrays, strictNullHandling, skipNulls, encodeDotInKeys, encoder, filter, sort, allowDots, serializeDate, format, formatter, encodeValuesOnly, charset, sideChannel, currentDepth) {
-      var obj = object4;
-      var ancestor = cannotCycle(object4, filter) ? void 0 : sideChannel.get(object4);
-      var step = 0;
-      if (ancestor && ancestor.depth > 0) {
-        step = currentDepth - ancestor.depth;
-        if (ancestor.step === step) {
-          throw new RangeError("Cyclic object value");
-        }
-      }
-      obj = typeof filter === "function" ? filter(prefix, obj) : obj;
-      if (obj instanceof Date) {
-        obj = serializeDate(obj);
-      } else if (generateArrayPrefix === "comma" && isArray(obj)) {
-        obj = utils.maybeMap(obj, function(value2) {
-          return serializeJoinedDates(value2, serializeDate);
-        });
-      }
-      if (obj === null) {
-        if (strictNullHandling) {
-          return formatter(encoder && !encodeValuesOnly ? encoder(prefix, defaults.encoder, charset, "key", format) : prefix);
-        }
-        obj = "";
-      }
-      if (isNonNullishPrimitive(obj) || utils.isBuffer(obj)) {
-        if (encoder) {
-          var keyValue = encodeValuesOnly ? prefix : encoder(prefix, defaults.encoder, charset, "key", format);
-          return [formatter(keyValue) + "=" + formatter(encoder(obj, defaults.encoder, charset, "value", format))];
-        }
-        return [formatter(prefix) + "=" + formatter(String(obj))];
-      }
-      var values = [];
-      if (typeof obj === "undefined") {
-        return values;
-      }
-      var objKeys;
-      if (generateArrayPrefix === "comma" && isArray(obj)) {
-        if (encoder) {
-          obj = utils.maybeMap(obj, function(v) {
-            return v == null ? v : encoder(v, defaults.encoder, charset, "value", format);
-          });
-        }
-        objKeys = [{ value: obj.length > 0 ? obj.length === 1 && obj[0] == null ? null : utils.toCoercible(obj).join(",") : void 0 }];
-      } else if (isArray(filter)) {
-        objKeys = filter;
-      } else {
-        var keys = Object.keys(obj);
-        objKeys = sort ? keys.sort(sort) : keys;
-      }
-      var encodedPrefix = String(prefix);
-      var adjustedPrefix = commaRoundTrip && isArray(obj) && obj.length === 1 ? encodedPrefix + "[]" : encodedPrefix;
-      if (allowEmptyArrays && isArray(obj) && obj.length === 0 && Object.keys(obj).length === 0) {
-        return formatter(encoder && !encodeValuesOnly ? encoder(adjustedPrefix, defaults.encoder, charset, "key", format) : adjustedPrefix) + "[]";
-      }
-      sideChannel.set(object4, { depth: currentDepth, step });
-      for (var j = 0; j < objKeys.length; ++j) {
-        var key = objKeys[j];
-        var value = typeof key === "object" && key && typeof key.value !== "undefined" ? key.value : obj[key];
-        if (key == null || skipNulls && value === null) {
-          continue;
-        }
-        var encodedKey = allowDots && encodeDotInKeys ? String(key).replace(/\./g, "%2E") : String(key);
-        var keyPrefix = isArray(obj) ? typeof generateArrayPrefix === "function" ? generateArrayPrefix(adjustedPrefix, encodedKey) : adjustedPrefix : adjustedPrefix + (allowDots ? "." + encodedKey : "[" + encodedKey + "]");
-        pushToArray(values, stringify2(
-          value,
-          keyPrefix,
-          generateArrayPrefix,
-          commaRoundTrip,
-          allowEmptyArrays,
-          strictNullHandling,
-          skipNulls,
-          encodeDotInKeys,
-          generateArrayPrefix === "comma" && encoder && isArray(obj) ? !encodeValuesOnly && encodeKeysOnly(encoder, value) || null : encoder,
-          filter,
-          sort,
-          allowDots,
-          serializeDate,
-          format,
-          formatter,
-          encodeValuesOnly,
-          charset,
-          sideChannel,
-          currentDepth + 1
-        ));
-      }
-      if (ancestor) {
-        sideChannel.set(object4, ancestor);
-      } else {
-        sideChannel["delete"](object4);
-      }
-      return values;
-    };
-    var normalizeStringifyOptions = function normalizeStringifyOptions2(opts) {
-      if (!opts) {
-        return defaults;
-      }
-      if (typeof opts.allowEmptyArrays !== "undefined" && typeof opts.allowEmptyArrays !== "boolean") {
-        throw new TypeError("`allowEmptyArrays` option can only be `true` or `false`, when provided");
-      }
-      if (typeof opts.encodeDotInKeys !== "undefined" && typeof opts.encodeDotInKeys !== "boolean") {
-        throw new TypeError("`encodeDotInKeys` option can only be `true` or `false`, when provided");
-      }
-      if (opts.encoder !== null && typeof opts.encoder !== "undefined" && typeof opts.encoder !== "function") {
-        throw new TypeError("Encoder has to be a function.");
-      }
-      var charset = opts.charset || defaults.charset;
-      if (typeof opts.charset !== "undefined" && opts.charset !== "utf-8" && opts.charset !== "iso-8859-1") {
-        throw new TypeError("The charset option must be either utf-8, iso-8859-1, or undefined");
-      }
-      var format = formats["default"];
-      if (typeof opts.format !== "undefined") {
-        if (!has.call(formats.formatters, opts.format)) {
-          throw new TypeError("Unknown format option provided.");
-        }
-        format = opts.format;
-      }
-      var formatter = formats.formatters[format];
-      var filter = defaults.filter;
-      if (typeof opts.filter === "function" || isArray(opts.filter)) {
-        filter = opts.filter;
-      }
-      var arrayFormat;
-      if (has.call(arrayPrefixGenerators, opts.arrayFormat)) {
-        arrayFormat = opts.arrayFormat;
-      } else if ("indices" in opts) {
-        arrayFormat = opts.indices ? "indices" : "repeat";
-      } else {
-        arrayFormat = defaults.arrayFormat;
-      }
-      if (typeof opts.commaRoundTrip !== "undefined" && typeof opts.commaRoundTrip !== "boolean") {
-        throw new TypeError("`commaRoundTrip` must be a boolean, or absent");
-      }
-      var allowDots = typeof opts.allowDots === "undefined" ? opts.encodeDotInKeys === true ? true : defaults.allowDots : !!opts.allowDots;
-      return {
-        addQueryPrefix: typeof opts.addQueryPrefix === "boolean" ? opts.addQueryPrefix : defaults.addQueryPrefix,
-        allowDots,
-        allowEmptyArrays: typeof opts.allowEmptyArrays === "boolean" ? !!opts.allowEmptyArrays : defaults.allowEmptyArrays,
-        arrayFormat,
-        charset,
-        charsetSentinel: typeof opts.charsetSentinel === "boolean" ? opts.charsetSentinel : defaults.charsetSentinel,
-        commaRoundTrip: !!opts.commaRoundTrip,
-        delimiter: typeof opts.delimiter === "undefined" ? defaults.delimiter : opts.delimiter,
-        encode: typeof opts.encode === "boolean" ? opts.encode : defaults.encode,
-        encodeDotInKeys: typeof opts.encodeDotInKeys === "boolean" ? opts.encodeDotInKeys : defaults.encodeDotInKeys,
-        encoder: typeof opts.encoder === "function" ? opts.encoder : defaults.encoder,
-        encodeValuesOnly: typeof opts.encodeValuesOnly === "boolean" ? opts.encodeValuesOnly : defaults.encodeValuesOnly,
-        filter,
-        format,
-        formatter,
-        serializeDate: typeof opts.serializeDate === "function" ? opts.serializeDate : defaults.serializeDate,
-        skipNulls: typeof opts.skipNulls === "boolean" ? opts.skipNulls : defaults.skipNulls,
-        sort: typeof opts.sort === "function" ? opts.sort : null,
-        strictNullHandling: typeof opts.strictNullHandling === "boolean" ? opts.strictNullHandling : defaults.strictNullHandling
-      };
-    };
-    module2.exports = function(object4, opts) {
-      var obj = object4;
-      var options = normalizeStringifyOptions(opts);
-      var objKeys;
-      var filter;
-      if (typeof options.filter === "function") {
-        filter = options.filter;
-        obj = filter("", obj);
-      } else if (isArray(options.filter)) {
-        filter = options.filter.slice();
-        objKeys = filter;
-      }
-      var keys = [];
-      if (typeof obj !== "object" || obj === null) {
-        return "";
-      }
-      var generateArrayPrefix = arrayPrefixGenerators[options.arrayFormat];
-      var commaRoundTrip = generateArrayPrefix === "comma" && options.commaRoundTrip;
-      if (!objKeys) {
-        objKeys = Object.keys(obj);
-      }
-      if (options.sort) {
-        objKeys.sort(options.sort);
-      }
-      var sideChannel = getSideChannel();
-      for (var i = 0; i < objKeys.length; ++i) {
-        var key = objKeys[i];
-        if (typeof key === "undefined" || key === null) {
-          continue;
-        }
-        var value = obj[key];
-        if (options.skipNulls && value === null) {
-          continue;
-        }
-        var encodedKey = options.encodeDotInKeys ? String(key).replace(/\./g, "%2E") : String(key);
-        pushToArray(keys, stringify(
-          value,
-          encodedKey,
-          generateArrayPrefix,
-          commaRoundTrip,
-          options.allowEmptyArrays,
-          options.strictNullHandling,
-          options.skipNulls,
-          options.encodeDotInKeys,
-          options.encode ? options.encoder : null,
-          filter,
-          options.sort,
-          options.allowDots,
-          options.serializeDate,
-          options.format,
-          options.formatter,
-          options.encodeValuesOnly,
-          options.charset,
-          sideChannel,
-          0
-        ));
-      }
-      var joined = keys.join(options.delimiter);
-      var prefix = options.addQueryPrefix === true ? "?" : "";
-      if (options.charsetSentinel) {
-        if (options.charset === "iso-8859-1") {
-          prefix += "utf8=%26%2310003%3B" + options.delimiter;
-        } else {
-          prefix += "utf8=%E2%9C%93" + options.delimiter;
-        }
-      }
-      return joined.length > 0 ? prefix + joined : "";
-    };
-  }
-});
-
-// node_modules/qs/lib/parse.js
-var require_parse2 = __commonJS({
-  "node_modules/qs/lib/parse.js"(exports2, module2) {
-    "use strict";
-    var getSideChannel = require_side_channel();
-    var utils = require_utils3();
-    var has = Object.prototype.hasOwnProperty;
-    var isArray = Array.isArray;
-    var getPrototypeOf = Object.getPrototypeOf;
-    var fromCharCode = String.fromCharCode;
-    var isPlainContainer = function isPlainContainer2(value) {
-      if (!value || typeof value !== "object") {
-        return false;
-      }
-      if (isArray(value)) {
-        return true;
-      }
-      var proto = getPrototypeOf(value);
-      return proto === Object.prototype || proto === null;
-    };
-    var emptyCopyOf = function emptyCopyOf2(value, options) {
-      if (isArray(value)) {
-        var arr = [];
-        arr.length = value.length;
-        return arr;
-      }
-      return options.plainObjects || getPrototypeOf(value) === null ? { __proto__: null } : {};
-    };
-    var copyInput = function copyInput2(input, options) {
-      var copies = getSideChannel();
-      var result = {};
-      var queue = [{ source: input, target: result }];
-      for (var i = 0; i < queue.length; ++i) {
-        var source = queue[i].source;
-        var target = queue[i].target;
-        var keys = Object.keys(source);
-        for (var j = 0; j < keys.length; ++j) {
-          var value = source[keys[j]];
-          if (isPlainContainer(value)) {
-            if (!copies.has(value)) {
-              var copy = emptyCopyOf(value, options);
-              copies.set(value, copy);
-              queue[queue.length] = { source: value, target: copy };
-            }
-            utils.setProperty(target, keys[j], copies.get(value));
-          } else {
-            utils.setProperty(target, keys[j], value);
-          }
-        }
-      }
-      return result;
-    };
-    var defaults = {
-      allowDots: false,
-      allowEmptyArrays: false,
-      allowPrototypes: false,
-      allowSparse: false,
-      arrayLimit: 20,
-      charset: "utf-8",
-      charsetSentinel: false,
-      comma: false,
-      decodeDotInKeys: false,
-      decoder: utils.decode,
-      delimiter: "&",
-      depth: 5,
-      duplicates: "combine",
-      ignoreQueryPrefix: false,
-      interpretNumericEntities: false,
-      parameterLimit: 1e3,
-      parseArrays: true,
-      plainObjects: false,
-      strictDepth: false,
-      strictMerge: true,
-      strictNullHandling: false,
-      throwOnLimitExceeded: false
-    };
-    var interpretNumericEntities = function(str2) {
-      var skipLowSurrogate = false;
-      return str2.replace(/&#(\d+);(?=(?:&#(\d+);)?)/g, function($0, numberStr, nextStr) {
-        if (skipLowSurrogate) {
-          skipLowSurrogate = false;
-          return "";
-        }
-        var c = parseInt(numberStr, 10);
-        if (c > 1114111) {
-          return "\uFFFD";
-        }
-        if (c > 65535) {
-          c -= 65536;
-          return fromCharCode(55296 | c >> 10, 56320 | c & 1023);
-        }
-        if (c >= 55296 && c <= 57343) {
-          var next = nextStr ? parseInt(nextStr, 10) : 0;
-          if (c <= 56319 && next >= 56320 && next <= 57343) {
-            skipLowSurrogate = true;
-            return fromCharCode(c, next);
-          }
-          return "\uFFFD";
-        }
-        return fromCharCode(c);
-      });
-    };
-    var parseArrayValue = function(val, options, currentArrayLength) {
-      if (val && typeof val === "string" && options.comma && val.indexOf(",") > -1) {
-        if (options.throwOnLimitExceeded) {
-          var commaCount = 0;
-          var commaIndex = val.indexOf(",");
-          while (commaIndex > -1) {
-            commaCount += 1;
-            if (commaCount >= options.arrayLimit) {
-              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-            }
-            commaIndex = val.indexOf(",", commaIndex + 1);
-          }
-        }
-        return val.split(",");
-      }
-      if (options.throwOnLimitExceeded && currentArrayLength >= options.arrayLimit && currentArrayLength > 0) {
-        throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-      }
-      return val;
-    };
-    var combineDuplicate = function combineDuplicate2(existing, val, own2, options) {
-      var values = isArray(val) ? val : [val];
-      if (own2 && isArray(existing) && !utils.isOverflow(val) && existing.length + values.length <= options.arrayLimit) {
-        var offset = existing.length;
-        for (var i = 0; i < values.length; ++i) {
-          if (has.call(values, i)) {
-            existing[offset + i] = values[i];
-          }
-        }
-        existing.length = offset + values.length;
-        return existing;
-      }
-      return utils.combine(existing, val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
-    };
-    var isoSentinel = "utf8=%26%2310003%3b";
-    var charsetSentinel = "utf8=%e2%9c%93";
-    var topLevelDotsToBrackets = function topLevelDotsToBrackets2(key) {
-      var result = "";
-      var depth = 0;
-      for (var i = 0; i < key.length; i += 1) {
-        var cu = key.charCodeAt(i);
-        if (cu === 91) {
-          depth += 1;
-          result += "[";
-        } else if (cu === 93) {
-          if (depth > 0) {
-            depth -= 1;
-          }
-          result += "]";
-        } else if (cu === 46 && depth === 0 && i + 1 < key.length && key.charCodeAt(i + 1) !== 46 && key.charCodeAt(i + 1) !== 91) {
-          var start = i + 1;
-          var j = start;
-          while (j < key.length && key.charCodeAt(j) !== 46 && key.charCodeAt(j) !== 91) {
-            j += 1;
-          }
-          result += "[" + key.slice(start, j) + "]";
-          i = j - 1;
-        } else {
-          result += key.charAt(i);
-        }
-      }
-      return result;
-    };
-    var parseValues = function parseQueryStringValues(str2, options) {
-      var obj = { __proto__: null };
-      var combined = { __proto__: null };
-      var cleanStr = options.ignoreQueryPrefix ? str2.replace(/^\?/, "") : str2;
-      var rawStr = cleanStr;
-      cleanStr = cleanStr.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
-      var limit = options.parameterLimit === Infinity ? void 0 : options.parameterLimit;
-      var splitLimit = options.throwOnLimitExceeded && typeof limit !== "undefined" ? limit + 1 : limit;
-      var parts = cleanStr.split(options.delimiter, splitLimit);
-      var rawParts;
-      var hasLiteralBracketEquals = function(index) {
-        if (!rawParts) {
-          rawParts = rawStr.split(options.delimiter, splitLimit);
-        }
-        return rawParts.length !== parts.length || rawParts[index].indexOf("]=") !== -1;
-      };
-      if (options.throwOnLimitExceeded && typeof limit !== "undefined" && parts.length > limit) {
-        throw new RangeError("Parameter limit exceeded. Only " + limit + " parameter" + (limit === 1 ? "" : "s") + " allowed.");
-      }
-      var skipIndex = -1;
-      var i;
-      var charset = options.charset;
-      if (options.charsetSentinel) {
-        for (i = 0; i < parts.length; ++i) {
-          if (parts[i].indexOf("utf8=") === 0) {
-            var sentinel = parts[i].toLowerCase();
-            if (sentinel === charsetSentinel) {
-              charset = "utf-8";
-            } else if (sentinel === isoSentinel) {
-              charset = "iso-8859-1";
-            }
-            skipIndex = i;
-            i = parts.length;
-          }
-        }
-      }
-      for (i = 0; i < parts.length; ++i) {
-        if (i === skipIndex) {
-          continue;
-        }
-        var part = parts[i];
-        var equalsPos = part.indexOf("=");
-        var bracketEqualsPos = part.indexOf("]=");
-        var pos = bracketEqualsPos === -1 || bracketEqualsPos + 1 === equalsPos || part.lastIndexOf("[", equalsPos) === -1 && !hasLiteralBracketEquals(i) ? equalsPos : bracketEqualsPos + 1;
-        var keyEnd = pos === -1 ? part.length : pos;
-        var isEmptyBracketKey = keyEnd > 1 && part.slice(keyEnd - 2, keyEnd) === "[]";
-        var key;
-        var val;
-        if (pos === -1) {
-          key = options.decoder(part, defaults.decoder, charset, "key");
-          if (key === null) {
-            continue;
-          }
-          val = options.strictNullHandling ? null : "";
-        } else {
-          key = options.decoder(part.slice(0, pos), defaults.decoder, charset, "key");
-          if (key === null) {
-            continue;
-          }
-        }
-        if (typeof key === "string" && options.decodeDotInKeys) {
-          key = key.replace(/%2e/g, "%2E");
-        }
-        if (pos !== -1) {
-          val = utils.maybeMap(
-            parseArrayValue(
-              part.slice(pos + 1),
-              options,
-              isArray(obj[key]) && (options.duplicates === "combine" || isEmptyBracketKey) ? obj[key].length : 0
-            ),
-            function(encodedVal) {
-              return options.decoder(encodedVal, defaults.decoder, charset, "value");
-            }
-          );
-        }
-        if (val && options.interpretNumericEntities && charset === "iso-8859-1") {
-          val = utils.maybeMap(val, function(value) {
-            return value ? interpretNumericEntities(String(value)) : value;
-          });
-        }
-        if (isEmptyBracketKey) {
-          val = isArray(val) ? [val] : val;
-        }
-        if (options.comma && isArray(val) && val.length > options.arrayLimit) {
-          val = utils.combine([], val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
-        }
-        var existing = has.call(obj, key);
-        if (existing && (options.duplicates === "combine" || isEmptyBracketKey)) {
-          obj[key] = combineDuplicate(obj[key], val, obj[key] === combined[key], options);
-          combined[key] = obj[key];
-        } else if (!existing || options.duplicates === "last") {
-          obj[key] = val;
-        }
-      }
-      return obj;
-    };
-    var stripWrappingBrackets = function stripWrappingBrackets2(key) {
-      return key.charAt(0) === "[" && key.charAt(key.length - 1) === "]" ? key.slice(1, -1) : key;
-    };
-    var parseObject = function(chain, val, options, valuesParsed) {
-      var currentArrayLength = 0;
-      if (chain.length > 0 && chain[chain.length - 1] === "[]") {
-        var parentKey = chain.slice(0, -1).join("");
-        currentArrayLength = Array.isArray(val) && val[parentKey] ? val[parentKey].length : 0;
-      }
-      var leaf = valuesParsed ? val : parseArrayValue(val, options, currentArrayLength);
-      if (leaf !== val && isArray(leaf) && leaf.length > options.arrayLimit) {
-        leaf = utils.combine([], leaf, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
-      }
-      for (var i = chain.length - 1; i >= 0; --i) {
-        var obj;
-        var root = chain[i];
-        if (root === "[]" && options.parseArrays) {
-          if (utils.isOverflow(leaf)) {
-            obj = leaf;
-          } else {
-            obj = options.allowEmptyArrays && (leaf === "" || options.strictNullHandling && leaf === null) ? [] : utils.isPrimitive(leaf) && options.arrayLimit >= 1 ? [leaf] : utils.combine(
-              [],
-              leaf,
-              options.arrayLimit,
-              options.plainObjects,
-              options.throwOnLimitExceeded
-            );
-          }
-        } else {
-          obj = options.plainObjects ? { __proto__: null } : {};
-          var cleanRoot = stripWrappingBrackets(root);
-          var decodedRoot = options.decodeDotInKeys ? cleanRoot.replace(/%2E/gi, ".") : cleanRoot;
-          var index = parseInt(decodedRoot, 10);
-          var isValidArrayIndex = !isNaN(index) && root !== decodedRoot && String(index) === decodedRoot && index >= 0 && options.parseArrays;
-          if (!options.parseArrays && decodedRoot === "") {
-            obj[0] = leaf;
-          } else if (isValidArrayIndex && index < options.arrayLimit) {
-            obj = [];
-            obj[index] = leaf;
-          } else if (isValidArrayIndex && options.throwOnLimitExceeded) {
-            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-          } else if (isValidArrayIndex) {
-            obj[index] = leaf;
-            utils.markOverflow(obj, index);
-          } else if (decodedRoot !== "__proto__") {
-            obj[decodedRoot] = leaf;
-          }
-        }
-        leaf = obj;
-      }
-      return leaf;
-    };
-    var splitKeyIntoSegments = function splitKeyIntoSegments2(originalKey, options) {
-      var key = options.allowDots ? topLevelDotsToBrackets(originalKey) : originalKey;
-      if (options.depth <= 0) {
-        if (!options.plainObjects && has.call(Object.prototype, stripWrappingBrackets(key))) {
-          if (!options.allowPrototypes) {
-            return;
-          }
-        }
-        return [key];
-      }
-      var segments = [];
-      var first = key.indexOf("[");
-      var parent = first >= 0 ? key.slice(0, first) : key;
-      if (parent) {
-        if (!options.plainObjects && has.call(Object.prototype, parent)) {
-          if (!options.allowPrototypes) {
-            return;
-          }
-        }
-        segments[segments.length] = parent;
-      }
-      var n = key.length;
-      var open2 = first;
-      var collected = 0;
-      while (open2 >= 0 && collected < options.depth) {
-        var level = 1;
-        var i = open2 + 1;
-        var close = -1;
-        while (i < n && close < 0) {
-          var cu = key.charCodeAt(i);
-          if (cu === 91) {
-            level += 1;
-          } else if (cu === 93) {
-            level -= 1;
-            if (level === 0) {
-              close = i;
-            }
-          }
-          i += 1;
-        }
-        if (close < 0) {
-          segments[segments.length] = "[" + key.slice(open2) + "]";
-          return segments;
-        }
-        var seg = key.slice(open2, close + 1);
-        var content = seg.slice(1, -1);
-        if (!options.plainObjects && has.call(Object.prototype, content) && !options.allowPrototypes) {
-          return;
-        }
-        segments[segments.length] = seg;
-        collected += 1;
-        open2 = key.indexOf("[", close + 1);
-      }
-      if (open2 >= 0) {
-        if (options.strictDepth === true) {
-          throw new RangeError("Input depth exceeded depth option of " + options.depth + " and strictDepth is true");
-        }
-        segments[segments.length] = "[" + key.slice(open2) + "]";
-      }
-      return segments;
-    };
-    var isFlatKey = function isFlatKey2(key, options) {
-      return key !== "" && key !== "__proto__" && key.indexOf("[") === -1 && (!options.allowDots || key.indexOf(".") === -1) && (!options.decodeDotInKeys || key.indexOf("%") === -1) && (options.plainObjects || options.allowPrototypes || !has.call(Object.prototype, key));
-    };
-    var parseKeys = function parseQueryStringKeys(givenKey, val, options, valuesParsed) {
-      if (!givenKey) {
-        return;
-      }
-      var keys = splitKeyIntoSegments(givenKey, options);
-      if (!keys) {
-        return;
-      }
-      return parseObject(keys, val, options, valuesParsed);
-    };
-    var normalizeParseOptions = function normalizeParseOptions2(opts) {
-      if (!opts) {
-        return defaults;
-      }
-      if (typeof opts.allowEmptyArrays !== "undefined" && typeof opts.allowEmptyArrays !== "boolean") {
-        throw new TypeError("`allowEmptyArrays` option can only be `true` or `false`, when provided");
-      }
-      if (typeof opts.decodeDotInKeys !== "undefined" && typeof opts.decodeDotInKeys !== "boolean") {
-        throw new TypeError("`decodeDotInKeys` option can only be `true` or `false`, when provided");
-      }
-      if (opts.decoder !== null && typeof opts.decoder !== "undefined" && typeof opts.decoder !== "function") {
-        throw new TypeError("Decoder has to be a function.");
-      }
-      if (typeof opts.charset !== "undefined" && opts.charset !== "utf-8" && opts.charset !== "iso-8859-1") {
-        throw new TypeError("The charset option must be either utf-8, iso-8859-1, or undefined");
-      }
-      if (typeof opts.throwOnLimitExceeded !== "undefined" && typeof opts.throwOnLimitExceeded !== "boolean") {
-        throw new TypeError("`throwOnLimitExceeded` option must be a boolean");
-      }
-      var charset = typeof opts.charset === "undefined" ? defaults.charset : opts.charset;
-      var duplicates = typeof opts.duplicates === "undefined" ? defaults.duplicates : opts.duplicates;
-      if (duplicates !== "combine" && duplicates !== "first" && duplicates !== "last") {
-        throw new TypeError("The duplicates option must be either combine, first, or last");
-      }
-      var allowDots = typeof opts.allowDots === "undefined" ? opts.decodeDotInKeys === true ? true : defaults.allowDots : !!opts.allowDots;
-      return {
-        allowDots,
-        allowEmptyArrays: typeof opts.allowEmptyArrays === "boolean" ? !!opts.allowEmptyArrays : defaults.allowEmptyArrays,
-        allowPrototypes: typeof opts.allowPrototypes === "boolean" ? opts.allowPrototypes : defaults.allowPrototypes,
-        allowSparse: typeof opts.allowSparse === "boolean" ? opts.allowSparse : defaults.allowSparse,
-        arrayLimit: typeof opts.arrayLimit === "number" ? opts.arrayLimit : defaults.arrayLimit,
-        charset,
-        charsetSentinel: typeof opts.charsetSentinel === "boolean" ? opts.charsetSentinel : defaults.charsetSentinel,
-        comma: typeof opts.comma === "boolean" ? opts.comma : defaults.comma,
-        decodeDotInKeys: typeof opts.decodeDotInKeys === "boolean" ? opts.decodeDotInKeys : defaults.decodeDotInKeys,
-        decoder: typeof opts.decoder === "function" ? opts.decoder : defaults.decoder,
-        delimiter: typeof opts.delimiter === "string" || utils.isRegExp(opts.delimiter) ? opts.delimiter : defaults.delimiter,
-        // eslint-disable-next-line no-implicit-coercion, no-extra-parens
-        depth: typeof opts.depth === "number" || opts.depth === false ? +opts.depth : defaults.depth,
-        duplicates,
-        ignoreQueryPrefix: opts.ignoreQueryPrefix === true,
-        interpretNumericEntities: typeof opts.interpretNumericEntities === "boolean" ? opts.interpretNumericEntities : defaults.interpretNumericEntities,
-        parameterLimit: typeof opts.parameterLimit === "number" ? opts.parameterLimit : defaults.parameterLimit,
-        parseArrays: opts.parseArrays !== false,
-        plainObjects: typeof opts.plainObjects === "boolean" ? opts.plainObjects : defaults.plainObjects,
-        strictDepth: typeof opts.strictDepth === "boolean" ? !!opts.strictDepth : defaults.strictDepth,
-        strictMerge: typeof opts.strictMerge === "boolean" ? !!opts.strictMerge : defaults.strictMerge,
-        strictNullHandling: typeof opts.strictNullHandling === "boolean" ? opts.strictNullHandling : defaults.strictNullHandling,
-        throwOnLimitExceeded: typeof opts.throwOnLimitExceeded === "boolean" ? opts.throwOnLimitExceeded : false
-      };
-    };
-    module2.exports = function(str2, opts) {
-      var options = normalizeParseOptions(opts);
-      if (str2 === "" || str2 === null || typeof str2 === "undefined") {
-        return options.plainObjects ? { __proto__: null } : {};
-      }
-      var isString = typeof str2 === "string";
-      var tempObj = isString ? parseValues(str2, options) : copyInput(str2, options);
-      var obj = options.plainObjects ? { __proto__: null } : {};
-      var merging = isString ? null : getSideChannel();
-      var keys = Object.keys(tempObj);
-      for (var i = 0; i < keys.length; ++i) {
-        var key = keys[i];
-        if (isString && isFlatKey(key, options)) {
-          obj[key] = has.call(obj, key) ? utils.merge(obj[key], tempObj[key], options) : tempObj[key];
-        } else {
-          obj = utils.merge(obj, parseKeys(key, tempObj[key], options, isString), options, merging);
-        }
-      }
-      if (options.allowSparse === true) {
-        return obj;
-      }
-      return utils.compact(obj);
-    };
-  }
-});
-
-// node_modules/qs/lib/index.js
-var require_lib3 = __commonJS({
-  "node_modules/qs/lib/index.js"(exports2, module2) {
-    "use strict";
-    var stringify = require_stringify2();
-    var parse3 = require_parse2();
-    var formats = require_formats3();
-    module2.exports = {
-      formats,
-      parse: parse3,
-      stringify
-    };
-  }
-});
-
 // node_modules/express/lib/middleware/query.js
 var require_query = __commonJS({
   "node_modules/express/lib/middleware/query.js"(exports2, module2) {
     "use strict";
     var merge2 = require_utils_merge();
     var parseUrl = require_parseurl();
-    var qs = require_lib3();
+    var qs = require_lib2();
     module2.exports = function query(options) {
       var opts = merge2({}, options);
       var queryparse = qs.parse;
@@ -69462,7 +68270,7 @@ var require_proxy_addr = __commonJS({
 });
 
 // node_modules/express/lib/utils.js
-var require_utils4 = __commonJS({
+var require_utils3 = __commonJS({
   "node_modules/express/lib/utils.js"(exports2) {
     "use strict";
     var Buffer3 = require_safe_buffer().Buffer;
@@ -69473,7 +68281,7 @@ var require_utils4 = __commonJS({
     var mime = require_send().mime;
     var etag = require_etag();
     var proxyaddr = require_proxy_addr();
-    var qs = require_lib3();
+    var qs = require_lib2();
     var querystring = require("querystring");
     exports2.etag = createETagGenerator({ weak: false });
     exports2.wetag = createETagGenerator({ weak: true });
@@ -69611,9 +68419,9 @@ var require_application = __commonJS({
     var debug = require_src3()("express:application");
     var View2 = require_view();
     var http = require("http");
-    var compileETag = require_utils4().compileETag;
-    var compileQueryParser = require_utils4().compileQueryParser;
-    var compileTrust = require_utils4().compileTrust;
+    var compileETag = require_utils3().compileETag;
+    var compileQueryParser = require_utils3().compileQueryParser;
+    var compileTrust = require_utils3().compileTrust;
     var deprecate = require_depd()("express");
     var flatten = require_array_flatten();
     var merge2 = require_utils_merge();
@@ -70591,7 +69399,7 @@ var require_request = __commonJS({
       var method = this.method;
       var res = this.res;
       var status = res.statusCode;
-      if ("GET" !== method && "HEAD" !== method) return false;
+      if ("GET" !== method && "HEAD" !== method && "QUERY" !== method) return false;
       if (status >= 200 && status < 300 || 304 === status) {
         return fresh(this.headers, {
           "etag": res.get("ETag"),
@@ -70888,15 +69696,15 @@ var require_response = __commonJS({
     var encodeUrl = require_encodeurl();
     var escapeHtml = require_escape_html();
     var http = require("http");
-    var isAbsolute3 = require_utils4().isAbsolute;
+    var isAbsolute3 = require_utils3().isAbsolute;
     var onFinished = require_on_finished();
     var path = require("path");
     var statuses = require_statuses();
     var merge2 = require_utils_merge();
     var sign2 = require_cookie_signature().sign;
-    var normalizeType = require_utils4().normalizeType;
-    var normalizeTypes = require_utils4().normalizeTypes;
-    var setCharset = require_utils4().setCharset;
+    var normalizeType = require_utils3().normalizeType;
+    var normalizeTypes = require_utils3().normalizeTypes;
+    var setCharset = require_utils3().setCharset;
     var cookie = require_cookie();
     var send = require_send();
     var extname = path.extname;
@@ -75184,7 +73992,7 @@ var require_streams2 = __commonJS({
 });
 
 // node_modules/raw-body/node_modules/iconv-lite/lib/index.js
-var require_lib4 = __commonJS({
+var require_lib3 = __commonJS({
   "node_modules/raw-body/node_modules/iconv-lite/lib/index.js"(exports2, module2) {
     "use strict";
     var Buffer3 = require_safer().Buffer;
@@ -75322,7 +74130,7 @@ var require_raw_body2 = __commonJS({
     var asyncHooks = tryRequireAsyncHooks();
     var bytes = require_bytes();
     var createError = require_http_errors();
-    var iconv = require_lib4();
+    var iconv = require_lib3();
     var unpipe = require_unpipe();
     module2.exports = getRawBody2;
     var ICONV_ENCODING_MESSAGE_REGEXP = /^Encoding not recognized: /;
